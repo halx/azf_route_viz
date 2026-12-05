@@ -1,0 +1,483 @@
+"""Unit and integration tests for azf_route_utils and route_visualizer.py."""
+
+from __future__ import annotations
+
+import ast
+import gzip
+import json
+from pathlib import Path
+
+import jupytext
+import pandas as pd
+import pytest
+from PIL import Image
+
+from azf_route_utils import (
+    AiZynthOutputIndex,
+    LiveRouteExplorer,
+    canonicalize_smiles,
+    extract_precursors_table,
+    extract_reactions_table,
+    inspect_json_schema,
+    load_top_molecules,
+    render_route_image,
+    resolve_selected_smiles,
+    select_mols2grid_columns,
+    summarize_routes,
+    summarize_target_record,
+)
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+NOTEBOOK_PATH = REPO_ROOT / "route_visualizer.py"
+
+SAMPLE_CSV = Path(
+    "/home/halx/projects/AstraTX/covalent/Z32386228/R1/run13/stage1_1.csv"
+)
+SAMPLE_AZF_DIR = Path(
+    "/home/halx/projects/AstraTX/covalent/Z32386228/R1/run13/reinvent-aizynthfinder-outputs"
+)
+
+
+def _sample_schema() -> dict:
+    return {
+        "fields": [
+            {"name": "index", "type": "integer"},
+            {"name": "target", "type": "string"},
+            {"name": "is_solved", "type": "boolean"},
+            {"name": "top_score", "type": "number"},
+            {"name": "trees", "type": "string"},
+        ],
+        "primaryKey": ["index"],
+        "pandas_version": "1.4.0",
+    }
+
+
+def _sample_solved_tree() -> dict:
+    return {
+        "type": "mol",
+        "hide": False,
+        "smiles": "CC(=O)Nc1ccccc1",
+        "is_chemical": True,
+        "in_stock": False,
+        "scores": {
+            "state score": 0.994,
+            "number of reactions": 1,
+            "number of pre-cursors": 2,
+            "number of pre-cursors in stock": 2,
+            "reaction class membership": 1.0,
+            "stock availability": 0.85,
+        },
+        "metadata": {"created_at_iteration": 5, "is_solved": True},
+        "children": [
+            {
+                "type": "reaction",
+                "hide": False,
+                "smiles": "CC(=O)Nc1ccccc1>>CC(=O)Cl.Nc1ccccc1",
+                "is_reaction": True,
+                "metadata": {
+                    "classification": "2.1.1 Acylation",
+                    "policy_name": "uspto",
+                    "policy_probability": 0.42,
+                    "policy_probability_rank": 1,
+                    "library_occurence": 1200,
+                    "template_code": 123,
+                    "template": "[C:1](=[O:2])-[N:3]>>[C:1](=[O:2])-Cl.[N:3]",
+                    "mapped_reaction_smiles": "[CH3:1][C:2](=[O:3])[NH:4][c:5]1[cH:6][cH:7][cH:8][cH:9][cH:10]1>>[CH3:1][C:2](=[O:3])Cl.[NH2:4][c:5]1[cH:6][cH:7][cH:8][cH:9][cH:10]1",
+                },
+                "children": [
+                    {
+                        "type": "mol",
+                        "hide": False,
+                        "smiles": "CC(=O)Cl",
+                        "is_chemical": True,
+                        "in_stock": True,
+                    },
+                    {
+                        "type": "mol",
+                        "hide": False,
+                        "smiles": "Nc1ccccc1",
+                        "is_chemical": True,
+                        "in_stock": True,
+                    },
+                ],
+            }
+        ],
+    }
+
+
+def _sample_unsolved_tree() -> dict:
+    return {
+        "type": "mol",
+        "hide": False,
+        "smiles": "CCO",
+        "is_chemical": True,
+        "in_stock": False,
+        "scores": {
+            "state score": 0.0491,
+            "number of reactions": 0,
+            "number of pre-cursors": 1,
+            "number of pre-cursors in stock": 0,
+            "reaction class membership": 1.0,
+            "stock availability": 0.2,
+        },
+        "metadata": {"created_at_iteration": 0, "is_solved": False},
+    }
+
+
+def _write_azf_json(path: Path, records: list[dict], gzipped: bool = True) -> None:
+    payload = {"schema": _sample_schema(), "data": records}
+    if gzipped:
+        with gzip.open(path, "wt", encoding="utf-8") as fh:
+            json.dump(payload, fh)
+    else:
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh)
+
+
+# ---------------------------------------------------------------------------
+# Unit tests
+# ---------------------------------------------------------------------------
+
+
+def test_load_top_molecules_filters_invalid_and_deduplicates(tmp_path: Path) -> None:
+    csv_file = tmp_path / "stage1.csv"
+    df = pd.DataFrame(
+        [
+            {"SMILES": "INVALID_HIGH", "Score": 0.99, "SMILES_state": 0, "step": 1},
+            {"SMILES": "CCO", "Score": 0.50, "SMILES_state": 1, "step": 1},
+            {"SMILES": "CCO", "Score": 0.85, "SMILES_state": 1, "step": 5},
+            {"SMILES": "CCO", "Score": 0.00, "SMILES_state": 2, "step": 5},
+            {"SMILES": "CCC", "Score": 0.70, "SMILES_state": 1, "step": 2},
+            {"SMILES": "   ", "Score": 0.95, "SMILES_state": 1, "step": 3},
+            {"SMILES": "CCCC", "Score": 0.60, "SMILES_state": 1, "step": 4},
+        ]
+    )
+    df.to_csv(csv_file, index=False)
+
+    top2 = load_top_molecules(csv_file, top_n=2)
+    assert list(top2["Rank"]) == [1, 2]
+    assert list(top2["SMILES"]) == ["CCO", "CCC"]
+    assert list(top2["Score"]) == [0.85, 0.70]
+    assert list(top2["step"]) == [5, 2]
+
+
+def test_load_top_molecules_validation_errors(tmp_path: Path) -> None:
+    csv_file = tmp_path / "bad.csv"
+    pd.DataFrame([{"foo": 1}]).to_csv(csv_file, index=False)
+
+    with pytest.raises(ValueError):
+        load_top_molecules(csv_file, top_n=0)
+
+    with pytest.raises(KeyError):
+        load_top_molecules(csv_file, top_n=5)
+
+
+def test_select_mols2grid_columns() -> None:
+    df = pd.DataFrame(
+        [
+            {
+                "Rank": 1,
+                "SMILES": "CCO",
+                "Score": 0.8,
+                "CAZP": 0.5,
+                "CAZP (raw)": 0.5,
+                "step": 10,
+                "logP (<=5) (raw)": 2.1,
+            }
+        ]
+    )
+    subset, tooltip = select_mols2grid_columns(df)
+    assert subset == ["img", "Rank", "Score", "CAZP (raw)", "step"]
+    assert "SMILES" in tooltip
+    assert "logP (<=5) (raw)" in tooltip
+
+
+def test_index_lookup_fast_path_scan_and_canonical_fallback(tmp_path: Path) -> None:
+    rec_solved = {
+        "index": 0,
+        "target": "CC(=O)Nc1ccccc1",
+        "is_solved": True,
+        "top_score": 0.994,
+        "number_of_steps": 1,
+        "number_of_precursors": 2,
+        "number_of_precursors_in_stock": 2,
+        "number_of_routes": 3,
+        "number_of_solved_routes": 2,
+        "search_time": 1.23,
+        "first_solution_time": 0.45,
+        "first_solution_iteration": 5,
+        "number_of_nodes": 40,
+        "max_transforms": 2,
+        "max_children": 5,
+        "precursors_availability": "Enamine_BB;zinc",
+        "policy_used_counts": {"uspto": 39},
+        "profiling": {"iterations": 100},
+        "stock_info": {
+            "CC(=O)Cl": ["Enamine_BB", "zinc"],
+            "Nc1ccccc1": ["zinc"],
+        },
+        "trees": [_sample_solved_tree()],
+    }
+    rec_unsolved = {
+        "index": 0,
+        "target": "CCO",
+        "is_solved": False,
+        "top_score": 0.0491,
+        "number_of_steps": 0,
+        "number_of_precursors": 1,
+        "number_of_precursors_in_stock": 0,
+        "stock_info": {"CCO": []},
+        "trees": [_sample_unsolved_tree()],
+    }
+
+    _write_azf_json(tmp_path / "output-1.json.gz", [rec_solved], gzipped=True)
+    _write_azf_json(tmp_path / "output-2.json", [rec_unsolved], gzipped=False)
+
+    idx = AiZynthOutputIndex(tmp_path)
+    assert len(idx.files) == 2
+
+    # Fast-path lookup with step hint (does not need to scan other files)
+    res_fast = idx.find("CC(=O)Nc1ccccc1", step_hint=1)
+    assert res_fast is not None
+    assert res_fast.match_type == "exact"
+    assert res_fast.source_file.name == "output-1.json.gz"
+    assert res_fast.is_solved is True
+
+    # Full scan lookup without step hint on plain .json
+    res_scan = idx.find("CCO")
+    assert res_scan is not None
+    assert res_scan.source_file.name == "output-2.json"
+    assert res_scan.is_solved is False
+
+    # Canonical SMILES fallback: non-canonical ethanol "OCC" -> matches "CCO"
+    assert canonicalize_smiles("OCC") == "CCO"
+    res_canon = idx.find("OCC")
+    assert res_canon is not None
+    assert res_canon.match_type == "canonical"
+    assert res_canon.matched_target == "CCO"
+
+    # Missing target
+    assert idx.find("c1ccccc1O") is None
+
+    # Schema inspection
+    schema_df = inspect_json_schema(tmp_path / "output-1.json.gz")
+    assert "target" in set(schema_df["name"])
+
+
+def test_metadata_extractors_and_rendering(tmp_path: Path) -> None:
+    rec = {
+        "index": 0,
+        "target": "CC(=O)Nc1ccccc1",
+        "is_solved": True,
+        "top_score": 0.994,
+        "number_of_steps": 1,
+        "number_of_precursors": 2,
+        "number_of_precursors_in_stock": 2,
+        "number_of_routes": 3,
+        "number_of_solved_routes": 2,
+        "search_time": 1.23,
+        "first_solution_time": 0.45,
+        "first_solution_iteration": 5,
+        "number_of_nodes": 40,
+        "max_transforms": 2,
+        "max_children": 5,
+        "precursors_availability": "Enamine_BB;zinc",
+        "policy_used_counts": {"uspto": 39},
+        "profiling": {"iterations": 100},
+        "stock_info": {
+            "CC(=O)Cl": ["Enamine_BB", "zinc"],
+            "Nc1ccccc1": ["zinc"],
+        },
+        "trees": [_sample_solved_tree(), _sample_unsolved_tree()],
+    }
+    _write_azf_json(tmp_path / "output-1.json.gz", [rec], gzipped=True)
+    idx = AiZynthOutputIndex(tmp_path)
+    res = idx.find("CC(=O)Nc1ccccc1", step_hint=1)
+    assert res is not None
+
+    csv_row = pd.Series({"Rank": 1, "Score": 0.88, "CAZP (raw)": 0.51, "step": 1})
+    summary_df = summarize_target_record(res, csv_row=csv_row)
+    summary_dict = dict(zip(summary_df["Field"], summary_df["Value"]))
+    assert summary_dict["Solved"] is True
+    assert summary_dict["REINVENT Rank"] == 1
+    assert summary_dict["Routes (Solved / Total / Stored)"] == "2 / 3 / 2"
+
+    routes_df = summarize_routes(res.record)
+    assert len(routes_df) == 2
+    assert list(routes_df["is_solved"]) == [True, False]
+    assert routes_df.loc[0, "stock_availability"] == pytest.approx(0.85)
+
+    prec_df = extract_precursors_table(res.trees[0], stock_info=res.record["stock_info"])
+    assert set(prec_df["smiles"]) == {"CC(=O)Cl", "Nc1ccccc1"}
+    assert prec_df["in_stock"].all()
+    assert "Enamine_BB, zinc" in set(prec_df["stock_catalogs"])
+
+    rxn_df = extract_reactions_table(res.trees[0])
+    assert len(rxn_df) == 1
+    assert rxn_df.loc[0, "classification"] == "2.1.1 Acylation"
+    assert rxn_df.loc[0, "policy_name"] == "uspto"
+    assert rxn_df.loc[0, "library_occurence"] == 1200
+
+    # Unsolved 0-step tree
+    assert extract_reactions_table(res.trees[1]).empty
+
+    # Image rendering
+    img = render_route_image(res.trees[0])
+    assert isinstance(img, Image.Image)
+    assert img.width > 0 and img.height > 0
+
+
+def test_resolve_selected_smiles() -> None:
+    df = pd.DataFrame(
+        [
+            {"Rank": 1, "SMILES": "CCO", "Score": 0.9, "step": 1},
+            {"Rank": 2, "SMILES": "CCC", "Score": 0.8, "step": 2},
+        ]
+    )
+    smi, row, src = resolve_selected_smiles(df, manual_smiles="CCC")
+    assert smi == "CCC"
+    assert row is not None and row["Rank"] == 2
+    assert src == "manual_smiles"
+
+    smi_def, row_def, src_def = resolve_selected_smiles(
+        df, manual_smiles=None, grid_name="nonexistent_grid_for_test"
+    )
+    assert smi_def == "CCO"
+    assert row_def is not None and row_def["Rank"] == 1
+    assert "default" in src_def
+
+
+def test_live_route_explorer_selection_updates(tmp_path: Path) -> None:
+    rec_solved = {
+        "index": 0,
+        "target": "CC(=O)Nc1ccccc1",
+        "is_solved": True,
+        "top_score": 0.994,
+        "number_of_steps": 1,
+        "number_of_precursors": 2,
+        "number_of_precursors_in_stock": 2,
+        "stock_info": {"CC(=O)Cl": ["Enamine_BB"], "Nc1ccccc1": ["zinc"]},
+        "trees": [_sample_solved_tree()],
+    }
+    rec_unsolved = {
+        "index": 0,
+        "target": "CCO",
+        "is_solved": False,
+        "top_score": 0.0491,
+        "number_of_steps": 0,
+        "number_of_precursors": 1,
+        "number_of_precursors_in_stock": 0,
+        "stock_info": {"CCO": []},
+        "trees": [_sample_unsolved_tree()],
+    }
+    _write_azf_json(tmp_path / "output-1.json.gz", [rec_solved], gzipped=True)
+    _write_azf_json(tmp_path / "output-2.json.gz", [rec_unsolved], gzipped=True)
+
+    df = pd.DataFrame(
+        [
+            {"Rank": 1, "SMILES": "CC(=O)Nc1ccccc1", "Score": 0.9, "step": 1},
+            {"Rank": 2, "SMILES": "CCO", "Score": 0.5, "step": 2},
+        ]
+    )
+    idx = AiZynthOutputIndex(tmp_path)
+    explorer = LiveRouteExplorer(df, idx, grid_name="test_live_explorer")
+    explorer.display(show_initial=True)
+
+    # Default initial selection is Rank 1
+    assert explorer.selected_smiles == "CC(=O)Nc1ccccc1"
+    assert explorer.lookup_result is not None
+    assert explorer.lookup_result.is_solved is True
+
+    # Simulate ticking checkbox for row 1 ("CCO") -> live updates immediately
+    explorer.grid.widget.selection = '{1: "CCO"}'
+    assert explorer.selected_smiles == "CCO"
+    assert explorer.selection == {1: "CCO"}
+    assert explorer.lookup_result is not None
+    assert explorer.lookup_result.source_file.name == "output-2.json.gz"
+    assert explorer.lookup_result.is_solved is False
+
+    # Simulate ticking row 0 while row 1 stays ticked -> switches to newly ticked row 0
+    explorer.grid.widget.selection = '{1: "CCO", 0: "CC(=O)Nc1ccccc1"}'
+    assert explorer.selected_smiles == "CC(=O)Nc1ccccc1"
+    assert explorer.lookup_result is not None
+    assert explorer.lookup_result.is_solved is True
+    assert explorer.current_tree is not None
+
+    # Save current route image works on the active selection
+    out_png = tmp_path / "live_route.png"
+    explorer.save_current_route_image(out_png)
+    assert out_png.is_file() and out_png.stat().st_size > 0
+
+    # Simulate unticking row 0 while row 1 remains -> falls back to remaining ticked row 1
+    explorer.grid.widget.selection = '{1: "CCO"}'
+    assert explorer.selected_smiles == "CCO"
+
+    # Simulate unticking all checkboxes -> clears active state cleanly
+    explorer.grid.widget.selection = "{}"
+    assert explorer.selected_smiles is None
+    assert explorer.lookup_result is None
+    assert explorer.current_tree is None
+
+
+def test_light_script_format_and_no_helper_defs() -> None:
+    nb = jupytext.read(NOTEBOOK_PATH, fmt="py:light")
+    code_cells = [c for c in nb.cells if c.cell_type == "code"]
+    md_cells = [c for c in nb.cells if c.cell_type == "markdown"]
+    assert len(code_cells) >= 6
+    assert len(md_cells) >= 6
+
+    tree = ast.parse(NOTEBOOK_PATH.read_text(encoding="utf-8"))
+    defined_funcs = [
+        node.name
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+    ]
+    assert defined_funcs == [], f"Notebook should not define helpers: {defined_funcs}"
+
+
+# ---------------------------------------------------------------------------
+# Integration tests on real sample REINVENT + AiZynthFinder run (if available)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(
+    not (SAMPLE_CSV.is_file() and SAMPLE_AZF_DIR.is_dir()),
+    reason="Sample REINVENT dataset not available on this host",
+)
+def test_real_dataset_end_to_end() -> None:
+    top20 = load_top_molecules(SAMPLE_CSV, top_n=20)
+    assert len(top20) == 20
+    assert (top20["SMILES_state"] != 0).all()
+    assert top20["SMILES"].is_unique
+    assert top20["Score"].is_monotonic_decreasing
+
+    idx = AiZynthOutputIndex(SAMPLE_AZF_DIR)
+    assert len(idx.files) >= 300
+
+    # Top-1 solved target
+    row0 = top20.iloc[0]
+    res0 = idx.find(row0["SMILES"], step_hint=int(row0["step"]))
+    assert res0 is not None
+    assert res0.is_solved is True
+    assert len(res0.trees) >= 1
+
+    routes_df = summarize_routes(res0.record)
+    assert len(routes_df) == len(res0.trees)
+
+    prec_df = extract_precursors_table(res0.trees[0], stock_info=res0.record["stock_info"])
+    assert not prec_df.empty
+    assert prec_df["in_stock"].all()
+
+    rxn_df = extract_reactions_table(res0.trees[0])
+    assert len(rxn_df) >= 1
+
+    img = render_route_image(res0.trees[0])
+    assert isinstance(img, Image.Image)
+    assert img.width > 100 and img.height > 100
+
+    # Full-index lookup without step_hint (also checks an unsolved top-20 molecule)
+    unsolved_row = top20[top20["step"] == 175].iloc[0]
+    res_unsolved = idx.find(unsolved_row["SMILES"], step_hint=None)
+    assert res_unsolved is not None
+    assert res_unsolved.is_solved is False
+    assert extract_reactions_table(res_unsolved.trees[0]).empty

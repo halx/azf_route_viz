@@ -1,0 +1,975 @@
+"""Helper utilities for visualizing AiZynthFinder synthesis routes from REINVENT runs.
+
+This module keeps all data loading, batch JSON indexing/lookup, metadata extraction,
+and notebook display logic cleanly separated from the Jupytext light-script notebook.
+"""
+
+from __future__ import annotations
+
+import ast
+import gzip
+import json
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+import pandas as pd
+from PIL import Image
+from rdkit import Chem
+
+DEFAULT_IN_STOCK_COLORS: dict[bool, str] = {True: "green", False: "orange"}
+DEFAULT_GRID_NAME: str = "azf_top_molecules"
+
+
+# ---------------------------------------------------------------------------
+# REINVENT CSV loading & filtering
+# ---------------------------------------------------------------------------
+
+
+def canonicalize_smiles(smiles: str) -> Optional[str]:
+    """Return RDKit canonical SMILES, or None if the input cannot be parsed."""
+    if not isinstance(smiles, str) or not smiles.strip():
+        return None
+    mol = Chem.MolFromSmiles(smiles.strip())
+    if mol is None:
+        return None
+    return Chem.MolToSmiles(mol, canonical=True)
+
+
+def load_top_molecules(
+    csv_path: str | Path,
+    top_n: int = 50,
+    score_col: str = "Score",
+    smiles_col: str = "SMILES",
+    state_col: str = "SMILES_state",
+) -> pd.DataFrame:
+    """Load a REINVENT CSV, exclude invalid molecules, deduplicate, and take top N.
+
+    Filtering pipeline:
+    1. Drop rows with invalid SMILES (``SMILES_state == 0`` when ``state_col`` exists)
+       or missing/blank ``SMILES`` / ``Score`` values.
+    2. Sort by ``score_col`` descending (tie-broken by ``step`` ascending if present).
+    3. Deduplicate by ``smiles_col`` using standard Pandas ``drop_duplicates``
+       (keeping the highest-scoring occurrence).
+    4. Select the top ``top_n`` rows and prepend a 1-based ``Rank`` column.
+    """
+    if top_n <= 0:
+        raise ValueError(f"top_n must be positive, got {top_n}")
+
+    path = Path(csv_path)
+    df = pd.read_csv(path)
+
+    missing = [c for c in (score_col, smiles_col) if c not in df.columns]
+    if missing:
+        raise KeyError(f"Required column(s) missing from {path}: {missing}")
+
+    filtered = df.copy()
+    if state_col in filtered.columns:
+        filtered = filtered[filtered[state_col] != 0]
+
+    filtered = filtered.dropna(subset=[smiles_col, score_col])
+    filtered = filtered[filtered[smiles_col].astype(str).str.strip() != ""]
+
+    sort_cols = [score_col]
+    ascending = [False]
+    if "step" in filtered.columns:
+        sort_cols.append("step")
+        ascending.append(True)
+
+    filtered = filtered.sort_values(
+        by=sort_cols, ascending=ascending, kind="mergesort"
+    )
+    deduped = filtered.drop_duplicates(subset=[smiles_col], keep="first")
+    top_df = deduped.head(top_n).reset_index(drop=True)
+    top_df.insert(0, "Rank", range(1, len(top_df) + 1))
+    return top_df
+
+
+def select_mols2grid_columns(
+    df: pd.DataFrame,
+    smiles_col: str = "SMILES",
+    score_col: str = "Score",
+    max_tooltip_cols: int = 10,
+) -> tuple[list[str], list[str]]:
+    """Choose sensible ``subset`` and ``tooltip`` columns for ``mols2grid``."""
+    subset: list[str] = ["img"]
+    for col in ("Rank", score_col, "CAZP (raw)", "CAZP", "step"):
+        if col in df.columns and col not in subset:
+            if col == "CAZP" and "CAZP (raw)" in subset:
+                continue
+            subset.append(col)
+
+    tooltip: list[str] = [smiles_col]
+    preferred_extras = [
+        c
+        for c in df.columns
+        if c.endswith("(raw)")
+        or c in ("route_signature (CAZP)", "starting_materials (CAZP)", "Input_Scaffold", "R-groups")
+    ]
+    for col in preferred_extras:
+        if col not in tooltip and len(tooltip) < max_tooltip_cols:
+            tooltip.append(col)
+
+    return subset, tooltip
+
+
+# ---------------------------------------------------------------------------
+# AiZynthFinder batch JSON inspection, indexing & lookup
+# ---------------------------------------------------------------------------
+
+
+def _open_json_file(path: Path) -> dict[str, Any]:
+    """Load a plain ``.json`` or gzipped ``.json.gz`` AiZynthFinder output file."""
+    if path.suffix == ".gz" or path.name.endswith(".json.gz"):
+        with gzip.open(path, "rt", encoding="utf-8") as fh:
+            return json.load(fh)
+    with open(path, "r", encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def _natural_sort_key(path: Path) -> list[Any]:
+    return [
+        int(tok) if tok.isdigit() else tok.lower()
+        for tok in re.split(r"(\d+)", path.name)
+    ]
+
+
+def inspect_json_schema(file_path: str | Path) -> pd.DataFrame:
+    """Return a DataFrame describing the embedded pandas-table JSON schema."""
+    payload = _open_json_file(Path(file_path))
+    schema = payload.get("schema", {})
+    fields = schema.get("fields", [])
+    return pd.DataFrame(fields)
+
+
+@dataclass
+class RouteLookupResult:
+    """Container for a matched AiZynthFinder target record and its source metadata."""
+
+    smiles: str
+    matched_target: str
+    match_type: str  # "exact" or "canonical"
+    source_file: Path
+    record: dict[str, Any]
+    schema: dict[str, Any]
+
+    @property
+    def trees(self) -> list[dict[str, Any]]:
+        return self.record.get("trees", []) or []
+
+    @property
+    def is_solved(self) -> bool:
+        return bool(self.record.get("is_solved", False))
+
+
+class AiZynthOutputIndex:
+    """Fast-path + lazily cached lookup across multiple AiZynthFinder JSON files.
+
+    REINVENT writes one AiZynthFinder output file per optimization batch (commonly
+    ``output-<step>.json.gz``). When ``step_hint`` is provided, ``find()`` probes
+    the expected batch file first (<10 ms). If not found there (or if no hint is
+    given), it builds and caches an in-memory ``{target_smiles: filepath}`` index
+    across all ``*.json.gz`` and ``*.json`` files in ``output_dir``, with optional
+    RDKit canonical-SMILES fallback.
+    """
+
+    def __init__(self, output_dir: str | Path) -> None:
+        self.output_dir = Path(output_dir)
+        if not self.output_dir.is_dir():
+            raise FileNotFoundError(
+                f"AiZynthFinder output directory not found: {self.output_dir}"
+            )
+        self._files: list[Path] = sorted(
+            [
+                p
+                for p in self.output_dir.iterdir()
+                if p.is_file()
+                and (p.name.endswith(".json.gz") or p.name.endswith(".json"))
+            ],
+            key=_natural_sort_key,
+        )
+        self._target_to_file: Optional[dict[str, Path]] = None
+        self._canonical_to_target: Optional[dict[str, tuple[str, Path]]] = None
+
+    @property
+    def files(self) -> list[Path]:
+        return list(self._files)
+
+    def _search_single_file(
+        self,
+        path: Path,
+        query_smiles: str,
+        canonical_query: Optional[str] = None,
+    ) -> Optional[RouteLookupResult]:
+        payload = _open_json_file(path)
+        records = payload.get("data", [])
+        schema = payload.get("schema", {})
+
+        for rec in records:
+            if rec.get("target") == query_smiles:
+                return RouteLookupResult(
+                    smiles=query_smiles,
+                    matched_target=rec["target"],
+                    match_type="exact",
+                    source_file=path,
+                    record=rec,
+                    schema=schema,
+                )
+
+        if canonical_query is not None:
+            for rec in records:
+                tgt = rec.get("target", "")
+                if canonicalize_smiles(tgt) == canonical_query:
+                    return RouteLookupResult(
+                        smiles=query_smiles,
+                        matched_target=tgt,
+                        match_type="canonical",
+                        source_file=path,
+                        record=rec,
+                        schema=schema,
+                    )
+        return None
+
+    def build_index(self) -> int:
+        """Scan all JSON files once and cache ``{target_smiles: filepath}``."""
+        mapping: dict[str, Path] = {}
+        for path in self._files:
+            payload = _open_json_file(path)
+            for rec in payload.get("data", []):
+                tgt = rec.get("target")
+                if tgt and tgt not in mapping:
+                    mapping[tgt] = path
+        self._target_to_file = mapping
+        self._canonical_to_target = None
+        return len(mapping)
+
+    def _ensure_canonical_index(self) -> dict[str, tuple[str, Path]]:
+        if self._target_to_file is None:
+            self.build_index()
+        assert self._target_to_file is not None
+        if self._canonical_to_target is None:
+            canon_map: dict[str, tuple[str, Path]] = {}
+            for tgt, path in self._target_to_file.items():
+                cs = canonicalize_smiles(tgt)
+                if cs and cs not in canon_map:
+                    canon_map[cs] = (tgt, path)
+            self._canonical_to_target = canon_map
+        return self._canonical_to_target
+
+    def find(
+        self,
+        smiles: str,
+        step_hint: Optional[int] = None,
+        allow_canonical_fallback: bool = True,
+    ) -> Optional[RouteLookupResult]:
+        """Look up ``smiles`` across batch JSON outputs."""
+        query = smiles.strip()
+        if not query:
+            return None
+
+        canonical_query = (
+            canonicalize_smiles(query) if allow_canonical_fallback else None
+        )
+
+        # 1. Fast path via REINVENT step -> output-{step}.json.gz / .json
+        if step_hint is not None:
+            step_int = int(step_hint)
+            for candidate_name in (
+                f"output-{step_int}.json.gz",
+                f"output-{step_int}.json",
+            ):
+                candidate = self.output_dir / candidate_name
+                if candidate.is_file():
+                    hit = self._search_single_file(
+                        candidate, query, canonical_query=canonical_query
+                    )
+                    if hit is not None:
+                        return hit
+
+        # 2. Cached exact index across all batch files
+        if self._target_to_file is None:
+            self.build_index()
+        assert self._target_to_file is not None
+
+        if query in self._target_to_file:
+            return self._search_single_file(self._target_to_file[query], query)
+
+        # 3. Canonical SMILES fallback (built from cached target keys, no extra disk scan)
+        if allow_canonical_fallback and canonical_query is not None:
+            canon_map = self._ensure_canonical_index()
+            if canonical_query in canon_map:
+                matched_tgt, path = canon_map[canonical_query]
+                hit = self._search_single_file(path, matched_tgt)
+                if hit is not None:
+                    return RouteLookupResult(
+                        smiles=query,
+                        matched_target=matched_tgt,
+                        match_type="canonical",
+                        source_file=path,
+                        record=hit.record,
+                        schema=hit.schema,
+                    )
+
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Metadata extraction
+# ---------------------------------------------------------------------------
+
+
+def _format_dict_inline(mapping: Any) -> str:
+    if not isinstance(mapping, dict) or not mapping:
+        return "-"
+    return ", ".join(f"{k}: {v}" for k, v in mapping.items())
+
+
+def summarize_target_record(
+    result: RouteLookupResult,
+    csv_row: Optional[pd.Series] = None,
+) -> pd.DataFrame:
+    """Create a structured summary table of target-level AiZynthFinder & CSV metadata."""
+    rec = result.record
+    rows: list[tuple[str, Any]] = [
+        ("Target SMILES", result.matched_target),
+        ("Match Type", result.match_type),
+        ("Source File", result.source_file.name),
+    ]
+
+    if csv_row is not None:
+        if "Rank" in csv_row.index:
+            rows.append(("REINVENT Rank", int(csv_row["Rank"])))
+        if "Score" in csv_row.index:
+            rows.append(("REINVENT Score", round(float(csv_row["Score"]), 5)))
+        if "CAZP (raw)" in csv_row.index and pd.notna(csv_row["CAZP (raw)"]):
+            rows.append(("REINVENT CAZP (raw)", round(float(csv_row["CAZP (raw)"]), 5)))
+        elif "CAZP" in csv_row.index and pd.notna(csv_row["CAZP"]):
+            rows.append(("REINVENT CAZP", round(float(csv_row["CAZP"]), 5)))
+        if "step" in csv_row.index and pd.notna(csv_row["step"]):
+            rows.append(("REINVENT Step", int(csv_row["step"])))
+
+    n_prec = rec.get("number_of_precursors", 0)
+    n_prec_stock = rec.get("number_of_precursors_in_stock", 0)
+    rows.extend(
+        [
+            ("Solved", bool(rec.get("is_solved", False))),
+            ("Top State Score", round(float(rec.get("top_score", 0.0)), 5)),
+            ("Top Route Steps", rec.get("number_of_steps", 0)),
+            ("Precursors in Stock", f"{n_prec_stock} / {n_prec}"),
+            ("Precursors Availability", rec.get("precursors_availability", "") or "-"),
+            (
+                "Routes (Solved / Total / Stored)",
+                f"{rec.get('number_of_solved_routes', 0)} / "
+                f"{rec.get('number_of_routes', 0)} / {len(result.trees)}",
+            ),
+            ("Search Time (s)", round(float(rec.get("search_time", 0.0)), 3)),
+            (
+                "First Solution Time (s)",
+                round(float(rec.get("first_solution_time", 0.0)), 3),
+            ),
+            (
+                "First Solution Iteration",
+                rec.get("first_solution_iteration", 0),
+            ),
+            ("Expanded Tree Nodes", rec.get("number_of_nodes", 0)),
+            (
+                "Max Transforms / Max Children",
+                f"{rec.get('max_transforms', 0)} / {rec.get('max_children', 0)}",
+            ),
+            ("Policy Used Counts", _format_dict_inline(rec.get("policy_used_counts"))),
+            ("Profiling", _format_dict_inline(rec.get("profiling"))),
+        ]
+    )
+    return pd.DataFrame(rows, columns=["Field", "Value"])
+
+
+def summarize_routes(record: dict[str, Any]) -> pd.DataFrame:
+    """Summarize all stored reaction trees in ``record['trees']``."""
+    trees = record.get("trees", []) or []
+    summary_rows: list[dict[str, Any]] = []
+
+    for idx, tree in enumerate(trees):
+        scores = tree.get("scores", {}) or {}
+        meta = tree.get("metadata", {}) or {}
+        row: dict[str, Any] = {
+            "route_idx": idx,
+            "is_solved": bool(meta.get("is_solved", False)),
+            "state_score": scores.get("state score"),
+            "stock_availability": scores.get("stock availability"),
+            "n_reactions": scores.get("number of reactions"),
+            "precursors_in_stock": scores.get("number of pre-cursors in stock"),
+            "precursors_total": scores.get("number of pre-cursors"),
+            "reaction_class_membership": scores.get("reaction class membership"),
+            "created_at_iteration": meta.get("created_at_iteration"),
+        }
+        # Preserve any additional custom score keys dynamically
+        known = {
+            "state score",
+            "stock availability",
+            "number of reactions",
+            "number of pre-cursors in stock",
+            "number of pre-cursors",
+            "reaction class membership",
+        }
+        for k, v in scores.items():
+            if k not in known:
+                row[k] = v
+        summary_rows.append(row)
+
+    return pd.DataFrame(summary_rows)
+
+
+def extract_precursors_table(
+    tree_dict: dict[str, Any],
+    stock_info: Optional[dict[str, list[str]]] = None,
+) -> pd.DataFrame:
+    """Extract leaf (starting material) molecules from a tree with stock catalogs."""
+    stock_map = stock_info if isinstance(stock_info, dict) else {}
+    leaf_counts: dict[str, dict[str, Any]] = {}
+
+    def _walk(node: dict[str, Any]) -> None:
+        children = node.get("children") or []
+        if node.get("type") == "mol" and not children:
+            smi = node.get("smiles", "")
+            in_stock = bool(node.get("in_stock", False))
+            if smi not in leaf_counts:
+                catalogs = stock_map.get(smi, [])
+                leaf_counts[smi] = {
+                    "smiles": smi,
+                    "in_stock": in_stock,
+                    "count": 1,
+                    "stock_catalogs": ", ".join(catalogs) if catalogs else "Not in stock",
+                }
+            else:
+                leaf_counts[smi]["count"] += 1
+        else:
+            for ch in children:
+                _walk(ch)
+
+    _walk(tree_dict)
+    df = pd.DataFrame(list(leaf_counts.values()))
+    if not df.empty:
+        df = df.sort_values(
+            by=["in_stock", "smiles"], ascending=[False, True]
+        ).reset_index(drop=True)
+    return df
+
+
+def extract_reactions_table(tree_dict: dict[str, Any]) -> pd.DataFrame:
+    """Extract reaction steps and their metadata from a reaction tree dictionary."""
+    rxn_rows: list[dict[str, Any]] = []
+
+    def _walk(node: dict[str, Any], depth: int, parent_mol_smiles: Optional[str]) -> None:
+        ntype = node.get("type")
+        children = node.get("children") or []
+        if ntype == "reaction":
+            meta = node.get("metadata", {}) or {}
+            reactants = [
+                ch.get("smiles", "") for ch in children if ch.get("type") == "mol"
+            ]
+            rxn_rows.append(
+                {
+                    "step": len(rxn_rows) + 1,
+                    "depth": depth,
+                    "product_smiles": parent_mol_smiles or "",
+                    "reactants_smiles": " . ".join(reactants),
+                    "classification": meta.get("classification", ""),
+                    "policy_name": meta.get("policy_name", ""),
+                    "policy_probability": meta.get("policy_probability"),
+                    "policy_probability_rank": meta.get("policy_probability_rank"),
+                    "library_occurence": meta.get("library_occurence"),
+                    "template_code": meta.get("template_code"),
+                    "template": meta.get("template", ""),
+                    "reaction_smiles": node.get("smiles", ""),
+                    "mapped_reaction_smiles": meta.get("mapped_reaction_smiles", ""),
+                }
+            )
+            for ch in children:
+                _walk(ch, depth + 1, parent_mol_smiles=None)
+        elif ntype == "mol":
+            mol_smi = node.get("smiles", "")
+            for ch in children:
+                _walk(ch, depth, parent_mol_smiles=mol_smi)
+
+    _walk(tree_dict, depth=1, parent_mol_smiles=None)
+    return pd.DataFrame(rxn_rows)
+
+
+# ---------------------------------------------------------------------------
+# Route rendering & Jupyter notebook display helpers
+# ---------------------------------------------------------------------------
+
+
+def render_route_image(
+    tree_dict: dict[str, Any],
+    in_stock_colors: Optional[dict[bool, str]] = None,
+    show_all: bool = True,
+) -> Image.Image:
+    """Render an AiZynthFinder route dictionary to a PIL Image via ``ReactionTree``."""
+    # Lazy import avoids upfront load cost until rendering is requested, and
+    # importing aizynthfinder.reactiontree directly avoids pytorch_lightning.
+    from aizynthfinder.reactiontree import ReactionTree
+
+    colors = (
+        dict(DEFAULT_IN_STOCK_COLORS)
+        if in_stock_colors is None
+        else dict(in_stock_colors)
+    )
+    rtree = ReactionTree.from_dict(tree_dict)
+    return rtree.to_image(in_stock_colors=colors, show_all=show_all)
+
+
+def display_mols2grid(
+    df: pd.DataFrame,
+    smiles_col: str = "SMILES",
+    score_col: str = "Score",
+    subset: Optional[list[str]] = None,
+    tooltip: Optional[list[str]] = None,
+    name: str = DEFAULT_GRID_NAME,
+    n_items_per_page: int = 12,
+    **kwargs: Any,
+):
+    """Display top-scoring molecules in an interactive ``mols2grid`` widget."""
+    import mols2grid
+
+    auto_subset, auto_tooltip = select_mols2grid_columns(
+        df, smiles_col=smiles_col, score_col=score_col
+    )
+    use_subset = subset if subset is not None else auto_subset
+    use_tooltip = tooltip if tooltip is not None else auto_tooltip
+
+    transform: dict[str, Any] = dict(kwargs.pop("transform", {}) or {})
+    for col in (score_col, "CAZP (raw)", "CAZP"):
+        if col in df.columns and col not in transform:
+            transform[col] = lambda v: f"{v:.4f}" if pd.notna(v) else "-"
+
+    return mols2grid.display(
+        df,
+        smiles_col=smiles_col,
+        subset=use_subset,
+        tooltip=use_tooltip,
+        transform=transform,
+        name=name,
+        n_items_per_page=n_items_per_page,
+        **kwargs,
+    )
+
+
+def resolve_selected_smiles(
+    df: pd.DataFrame,
+    manual_smiles: Optional[str] = None,
+    grid_name: str = DEFAULT_GRID_NAME,
+    smiles_col: str = "SMILES",
+) -> tuple[str, Optional[pd.Series], str]:
+    """Resolve the active SMILES from manual input, ``mols2grid`` selection, or rank #1.
+
+    When multiple checkboxes are ticked in ``mols2grid``, the most recently ticked
+    entry is returned. Returns ``(smiles, matching_csv_row_or_None, source_label)``.
+    """
+    selected: Optional[str] = None
+    source: str = ""
+
+    if manual_smiles is not None and str(manual_smiles).strip():
+        selected = str(manual_smiles).strip()
+        source = "manual_smiles"
+    else:
+        try:
+            import mols2grid
+
+            grid_sel = mols2grid.get_selection(grid_name)
+        except Exception:
+            grid_sel = {}
+
+        if grid_sel:
+            last_idx, last_smi = list(grid_sel.items())[-1]
+            selected = str(last_smi).strip()
+            source = f"mols2grid ({len(grid_sel)} selected; showing index {last_idx})"
+        elif not df.empty:
+            selected = str(df.iloc[0][smiles_col]).strip()
+            source = "default (top-1 scorer)"
+        else:
+            raise ValueError(
+                "No SMILES provided, no mols2grid selection active, and DataFrame is empty."
+            )
+
+    matching = df[df[smiles_col] == selected] if smiles_col in df.columns else pd.DataFrame()
+    csv_row: Optional[pd.Series] = matching.iloc[0] if not matching.empty else None
+    return selected, csv_row, source
+
+
+def display_route_viewer(
+    result: Optional[RouteLookupResult],
+    csv_row: Optional[pd.Series] = None,
+    route_idx: int = 0,
+    interactive: bool = True,
+    in_stock_colors: Optional[dict[bool, str]] = None,
+    show_all: bool = True,
+    on_route_change: Optional[Callable[[int], None]] = None,
+) -> None:
+    """Display target summary, routes overview, route image, and detailed metadata in Jupyter."""
+    from IPython.display import HTML, clear_output, display
+
+    if result is None:
+        display(
+            HTML(
+                "<p style='color:#b91c1c;font-weight:600;'>"
+                "Selected SMILES was not found in the AiZynthFinder output directory."
+                "</p>"
+            )
+        )
+        return
+
+    colors = (
+        dict(DEFAULT_IN_STOCK_COLORS)
+        if in_stock_colors is None
+        else dict(in_stock_colors)
+    )
+
+    display(HTML("<h3>Target &amp; Search Summary</h3>"))
+    display(summarize_target_record(result, csv_row=csv_row))
+
+    trees = result.trees
+    if not trees:
+        display(HTML("<p><em>No reaction trees stored for this target.</em></p>"))
+        return
+
+    routes_df = summarize_routes(result.record)
+    display(HTML(f"<h3>Stored Routes ({len(trees)})</h3>"))
+    display(routes_df)
+
+    stock_info = result.record.get("stock_info", {}) or {}
+
+    def _render_single_route(idx: int) -> None:
+        tree_dict = trees[idx]
+        scores = tree_dict.get("scores", {}) or {}
+        meta = tree_dict.get("metadata", {}) or {}
+        solved_badge = (
+            "<span style='color:#15803d;font-weight:700;'>SOLVED</span>"
+            if meta.get("is_solved")
+            else "<span style='color:#c2410c;font-weight:700;'>UNSOLVED</span>"
+        )
+        state_score = scores.get("state score")
+        stock_avail = scores.get("stock availability")
+        score_str = f"{state_score:.4f}" if isinstance(state_score, (int, float)) else "-"
+        avail_str = f"{stock_avail:.4f}" if isinstance(stock_avail, (int, float)) else "-"
+
+        display(
+            HTML(
+                f"<h4>Route #{idx} &mdash; {solved_badge} "
+                f"(state score: {score_str}, stock availability: {avail_str})</h4>"
+                f"<p style='font-size:0.9em;color:#444;'>"
+                f"Border legend: "
+                f"<span style='color:{colors.get(True, 'green')};font-weight:600;'>"
+                f"In stock ({colors.get(True, 'green')})</span> | "
+                f"<span style='color:{colors.get(False, 'orange')};font-weight:600;'>"
+                f"Not in stock ({colors.get(False, 'orange')})</span></p>"
+            )
+        )
+
+        img = render_route_image(
+            tree_dict, in_stock_colors=colors, show_all=show_all
+        )
+        display(img)
+
+        display(HTML("<h4>Precursors &amp; Stock Availability</h4>"))
+        display(extract_precursors_table(tree_dict, stock_info=stock_info))
+
+        rxn_df = extract_reactions_table(tree_dict)
+        display(HTML("<h4>Reaction Steps Metadata</h4>"))
+        if rxn_df.empty:
+            display(HTML("<p><em>No reaction steps in this tree (0-step route).</em></p>"))
+        else:
+            display_cols = [
+                c
+                for c in (
+                    "step",
+                    "depth",
+                    "classification",
+                    "policy_name",
+                    "policy_probability",
+                    "policy_probability_rank",
+                    "library_occurence",
+                    "template_code",
+                    "template",
+                    "product_smiles",
+                    "reactants_smiles",
+                )
+                if c in rxn_df.columns
+            ]
+            display(rxn_df[display_cols])
+
+    clamped_idx = max(0, min(route_idx, len(trees) - 1))
+    if on_route_change is not None:
+        on_route_change(clamped_idx)
+
+    if interactive and len(trees) > 1:
+        try:
+            import ipywidgets as widgets
+
+            options = []
+            for i, row in routes_df.iterrows():
+                status = "SOLVED" if row.get("is_solved") else "UNSOLVED"
+                sc = row.get("state_score")
+                sa = row.get("stock_availability")
+                nr = row.get("n_reactions")
+                label = (
+                    f"Route {int(row['route_idx'])} [{status}] | "
+                    f"steps={nr}, state={sc:.4f}, stock_avail={sa:.4f}"
+                    if isinstance(sc, (int, float)) and isinstance(sa, (int, float))
+                    else f"Route {int(row['route_idx'])} [{status}]"
+                )
+                options.append((label, int(row["route_idx"])))
+
+            dropdown = widgets.Dropdown(
+                options=options,
+                value=clamped_idx,
+                description="Route:",
+                layout=widgets.Layout(width="650px"),
+            )
+            out = widgets.Output()
+
+            def _on_change(change: dict[str, Any]) -> None:
+                if change.get("name") == "value":
+                    new_idx = int(change["new"])
+                    if on_route_change is not None:
+                        on_route_change(new_idx)
+                    with out:
+                        clear_output(wait=True)
+                        _render_single_route(new_idx)
+
+            dropdown.observe(_on_change, names="value")
+            display(dropdown, out)
+            with out:
+                _render_single_route(clamped_idx)
+            return
+        except Exception:
+            pass
+
+    _render_single_route(clamped_idx)
+
+
+def _parse_selection_payload(raw: Any) -> dict[int, str]:
+    """Parse ``MolGridWidget.selection`` into ``{row_idx: smiles}``."""
+    if isinstance(raw, dict):
+        return {int(k): str(v) for k, v in raw.items()}
+    if not isinstance(raw, str) or not raw.strip():
+        return {}
+    parsed = ast.literal_eval(raw)
+    if not isinstance(parsed, dict):
+        return {}
+    return {int(k): str(v) for k, v in parsed.items()}
+
+
+class LiveRouteExplorer:
+    """Connects a ``mols2grid.MolGrid`` tick-box selection to a live route viewer.
+
+    Ticking a checkbox in the grid immediately updates the ``ipywidgets.Output``
+    pane below and keeps ``selected_smiles``, ``csv_row``, ``lookup_result``,
+    ``route_idx``, and ``selection`` synced in Python for downstream cells.
+    """
+
+    def __init__(
+        self,
+        df: pd.DataFrame,
+        azf_index: AiZynthOutputIndex,
+        smiles_col: str = "SMILES",
+        score_col: str = "Score",
+        grid_name: str = DEFAULT_GRID_NAME,
+        in_stock_colors: Optional[dict[bool, str]] = None,
+        show_all: bool = True,
+        subset: Optional[list[str]] = None,
+        tooltip: Optional[list[str]] = None,
+        n_items_per_page: int = 12,
+        **grid_kwargs: Any,
+    ) -> None:
+        import ipywidgets as widgets
+        import mols2grid
+
+        self.df = df
+        self.azf_index = azf_index
+        self.smiles_col = smiles_col
+        self.score_col = score_col
+        self.grid_name = grid_name
+        self.in_stock_colors = (
+            dict(DEFAULT_IN_STOCK_COLORS)
+            if in_stock_colors is None
+            else dict(in_stock_colors)
+        )
+        self.show_all = show_all
+
+        auto_subset, auto_tooltip = select_mols2grid_columns(
+            df, smiles_col=smiles_col, score_col=score_col
+        )
+        self._subset = subset if subset is not None else auto_subset
+        self._tooltip = tooltip if tooltip is not None else auto_tooltip
+        self._n_items_per_page = n_items_per_page
+        self._transform: dict[str, Any] = dict(grid_kwargs.pop("transform", {}) or {})
+        for col in (score_col, "CAZP (raw)", "CAZP"):
+            if col in df.columns and col not in self._transform:
+                self._transform[col] = lambda v: f"{v:.4f}" if pd.notna(v) else "-"
+        self._grid_kwargs = grid_kwargs
+
+        # Live state accessible from downstream notebook cells
+        self.selection: dict[int, str] = {}
+        self.selected_smiles: Optional[str] = None
+        self.selection_source: str = ""
+        self.csv_row: Optional[pd.Series] = None
+        self.lookup_result: Optional[RouteLookupResult] = None
+        self.route_idx: int = 0
+
+        # Instantiate MolGrid directly so we can observe its synced AnyWidget
+        self.grid = mols2grid.MolGrid(df, smiles_col=smiles_col, name=grid_name)
+        self.output = widgets.Output()
+        self.grid.widget.observe(self._on_selection_change, names=["selection"])
+
+    @property
+    def current_tree(self) -> Optional[dict[str, Any]]:
+        """Return the currently displayed reaction tree dict, if available."""
+        if self.lookup_result is None or not self.lookup_result.trees:
+            return None
+        idx = max(0, min(self.route_idx, len(self.lookup_result.trees) - 1))
+        return self.lookup_result.trees[idx]
+
+    def _set_route_idx(self, idx: int) -> None:
+        self.route_idx = int(idx)
+
+    def _match_csv_row(
+        self, smiles: str, row_idx: Optional[int] = None
+    ) -> Optional[pd.Series]:
+        if (
+            row_idx is not None
+            and 0 <= row_idx < len(self.df)
+            and str(self.df.iloc[row_idx][self.smiles_col]) == smiles
+        ):
+            return self.df.iloc[row_idx]
+        if self.smiles_col in self.df.columns:
+            matches = self.df[self.df[self.smiles_col] == smiles]
+            if not matches.empty:
+                return matches.iloc[0]
+        return None
+
+    def select_smiles(
+        self,
+        smiles: str,
+        source: str = "manual",
+        row_idx: Optional[int] = None,
+    ) -> Optional[RouteLookupResult]:
+        """Look up ``smiles`` and update the live output pane and Python state."""
+        from IPython.display import HTML, clear_output, display
+
+        query = smiles.strip()
+        self.selected_smiles = query
+        self.selection_source = source
+        self.csv_row = self._match_csv_row(query, row_idx=row_idx)
+        self.route_idx = 0
+
+        step_hint = (
+            int(self.csv_row["step"])
+            if (self.csv_row is not None and "step" in self.csv_row.index and pd.notna(self.csv_row["step"]))
+            else None
+        )
+        self.lookup_result = self.azf_index.find(query, step_hint=step_hint)
+
+        with self.output:
+            clear_output(wait=True)
+            display(
+                HTML(
+                    f"<p style='margin:6px 0;'><strong>Selected ({source}):</strong> "
+                    f"<code>{query}</code></p>"
+                )
+            )
+            display_route_viewer(
+                self.lookup_result,
+                csv_row=self.csv_row,
+                route_idx=0,
+                interactive=True,
+                in_stock_colors=self.in_stock_colors,
+                show_all=self.show_all,
+                on_route_change=self._set_route_idx,
+            )
+
+        return self.lookup_result
+
+    def _on_selection_change(self, change: dict[str, Any]) -> None:
+        from IPython.display import HTML, clear_output, display
+
+        new_sel = _parse_selection_payload(change.get("new"))
+        prev_sel = self.selection
+        self.selection = dict(new_sel)
+
+        if not new_sel:
+            self.selected_smiles = None
+            self.selection_source = "none"
+            self.csv_row = None
+            self.lookup_result = None
+            self.route_idx = 0
+            with self.output:
+                clear_output(wait=True)
+                display(
+                    HTML(
+                        "<p style='color:#555;'><em>Tick a molecule checkbox in the grid "
+                        "above to visualize its AiZynthFinder synthesis route.</em></p>"
+                    )
+                )
+            return
+
+        added = [k for k in new_sel if k not in prev_sel]
+        chosen_idx = added[-1] if added else list(new_sel.keys())[-1]
+        chosen_smi = new_sel[chosen_idx]
+        source = (
+            f"mols2grid tick-box (index {chosen_idx}; {len(new_sel)} ticked)"
+        )
+        self.select_smiles(chosen_smi, source=source, row_idx=chosen_idx)
+
+    def display(self, show_initial: bool = True) -> "LiveRouteExplorer":
+        """Display the interactive ``mols2grid`` grid and live route viewer pane."""
+        from IPython.display import HTML, clear_output, display
+
+        grid_view = self.grid.display(
+            subset=self._subset,
+            tooltip=self._tooltip,
+            transform=self._transform,
+            n_items_per_page=self._n_items_per_page,
+            selection=True,
+            **self._grid_kwargs,
+        )
+        display(grid_view)
+        display(self.output)
+
+        if show_initial and not self.df.empty:
+            first_smi = str(self.df.iloc[0][self.smiles_col]).strip()
+            self.select_smiles(first_smi, source="default (Rank 1)", row_idx=0)
+        elif not self.df.empty:
+            with self.output:
+                clear_output(wait=True)
+                display(
+                    HTML(
+                        "<p style='color:#555;'><em>Tick a molecule checkbox in the grid "
+                        "above to visualize its AiZynthFinder synthesis route.</em></p>"
+                    )
+                )
+        return self
+
+    def save_current_route_image(self, output_path: str | Path) -> Path:
+        """Render and save the currently active synthesis route to ``output_path``."""
+        tree = self.current_tree
+        if tree is None:
+            raise ValueError("No synthesis route is currently selected.")
+        out = Path(output_path)
+        img = render_route_image(
+            tree, in_stock_colors=self.in_stock_colors, show_all=self.show_all
+        )
+        img.save(out)
+        return out
+
+
+def display_live_route_explorer(
+    df: pd.DataFrame,
+    azf_index: AiZynthOutputIndex,
+    show_initial: bool = True,
+    **kwargs: Any,
+) -> LiveRouteExplorer:
+    """Create and display a ``LiveRouteExplorer`` with live tick-box route updates."""
+    explorer = LiveRouteExplorer(df, azf_index, **kwargs)
+    return explorer.display(show_initial=show_initial)
