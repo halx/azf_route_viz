@@ -607,7 +607,7 @@ def display_route_viewer(
     show_all: bool = True,
     on_route_change: Optional[Callable[[int], None]] = None,
 ) -> None:
-    """Display target summary, routes overview, route image, and detailed metadata in Jupyter."""
+    """Display synthesis route visualization first, followed by target and routes tables."""
     from IPython.display import HTML, clear_output, display
 
     if result is None:
@@ -626,18 +626,14 @@ def display_route_viewer(
         else dict(in_stock_colors)
     )
 
-    display(HTML("<h3>Target &amp; Search Summary</h3>"))
-    display(summarize_target_record(result, csv_row=csv_row))
-
     trees = result.trees
     if not trees:
         display(HTML("<p><em>No reaction trees stored for this target.</em></p>"))
+        display(HTML("<h3>Target &amp; Search Summary</h3>"))
+        display(summarize_target_record(result, csv_row=csv_row))
         return
 
     routes_df = summarize_routes(result.record)
-    display(HTML(f"<h3>Stored Routes ({len(trees)})</h3>"))
-    display(routes_df)
-
     stock_info = result.record.get("stock_info", {}) or {}
 
     def _render_single_route(idx: int) -> None:
@@ -703,6 +699,7 @@ def display_route_viewer(
     if on_route_change is not None:
         on_route_change(clamped_idx)
 
+    rendered_interactive = False
     if interactive and len(trees) > 1:
         try:
             import ipywidgets as widgets
@@ -742,11 +739,18 @@ def display_route_viewer(
             display(dropdown, out)
             with out:
                 _render_single_route(clamped_idx)
-            return
+            rendered_interactive = True
         except Exception:
             pass
 
-    _render_single_route(clamped_idx)
+    if not rendered_interactive:
+        _render_single_route(clamped_idx)
+
+    display(HTML("<h3>Target &amp; Search Summary</h3>"))
+    display(summarize_target_record(result, csv_row=csv_row))
+
+    display(HTML(f"<h3>Stored Routes ({len(trees)})</h3>"))
+    display(routes_df)
 
 
 def _parse_selection_payload(raw: Any) -> dict[int, str]:

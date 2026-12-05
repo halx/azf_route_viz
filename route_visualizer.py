@@ -68,9 +68,9 @@ top_df[["Rank", "SMILES", "Score", "step"]].head(10)
 
 # ## 3. Live `mols2grid` Selection & Synthesis Route Viewer
 #
-# Tick any molecule's checkbox in the grid below — the target summary, stored routes table,
-# interactive route selector, retrosynthesis tree diagram, precursor stock catalogs, and
-# reaction metadata refresh **automatically** below the grid.
+# Tick any molecule's checkbox in the grid below — the interactive route selector and
+# retrosynthesis tree diagram refresh **automatically** right below the grid, followed by
+# precursor stock catalogs, reaction metadata, target summary, and stored routes.
 #
 # The active selection is also kept in Python on `explorer`:
 # `explorer.selected_smiles`, `explorer.selection`, `explorer.lookup_result`, `explorer.route_idx`.
