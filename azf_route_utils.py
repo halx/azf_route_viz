@@ -326,6 +326,51 @@ def _format_dict_inline(mapping: Any) -> str:
     return ", ".join(f"{k}: {v}" for k, v in mapping.items())
 
 
+def _count_tree_reactions(tree_dict: dict[str, Any]) -> int:
+    """Return the number of reaction nodes in ``tree_dict``."""
+    scores = tree_dict.get("scores", {}) or {}
+    if isinstance(scores.get("number of reactions"), (int, float)):
+        return int(scores["number of reactions"])
+    count = 0
+
+    def _walk(node: dict[str, Any]) -> None:
+        nonlocal count
+        if node.get("type") == "reaction":
+            count += 1
+        for ch in node.get("children") or []:
+            _walk(ch)
+
+    _walk(tree_dict)
+    return count
+
+
+def classify_route_status(tree_dict: dict[str, Any]) -> str:
+    """Classify a stored reaction tree as ``'solved'``, ``'partially solved'``, or ``'unsolved (0 steps)'``."""
+    meta = tree_dict.get("metadata", {}) or {}
+    if bool(meta.get("is_solved", False)):
+        return "solved"
+    if _count_tree_reactions(tree_dict) > 0:
+        return "partially solved"
+    return "unsolved (0 steps)"
+
+
+def select_default_route_idx(trees: list[dict[str, Any]]) -> int:
+    """Choose the best default route index to display.
+
+    For unsolved targets where ``StateScorer`` ranks the unexpanded 0-step root
+    molecule above 1+-step partial routes (e.g. ``0.0491 > 0.0476``), prefer the
+    first ``'partially solved'`` route so partial routes are immediately shown.
+    """
+    if not trees:
+        return 0
+    if classify_route_status(trees[0]) != "unsolved (0 steps)":
+        return 0
+    for idx, tree in enumerate(trees):
+        if classify_route_status(tree) == "partially solved":
+            return idx
+    return 0
+
+
 def summarize_target_record(
     result: RouteLookupResult,
     csv_row: Optional[pd.Series] = None,
@@ -350,11 +395,23 @@ def summarize_target_record(
         if "step" in csv_row.index and pd.notna(csv_row["step"]):
             rows.append(("REINVENT Step", int(csv_row["step"])))
 
+    is_solved = bool(rec.get("is_solved", False))
+    n_partial = sum(
+        1 for tr in result.trees if classify_route_status(tr) == "partially solved"
+    )
+    if is_solved:
+        route_status = "solved"
+    elif n_partial > 0:
+        route_status = f"partially solved ({n_partial} partial route(s) stored)"
+    else:
+        route_status = "unsolved (no expansion steps)"
+
     n_prec = rec.get("number_of_precursors", 0)
     n_prec_stock = rec.get("number_of_precursors_in_stock", 0)
     rows.extend(
         [
-            ("Solved", bool(rec.get("is_solved", False))),
+            ("Route Status", route_status),
+            ("Solved", is_solved),
             ("Top State Score", round(float(rec.get("top_score", 0.0)), 5)),
             ("Top Route Steps", rec.get("number_of_steps", 0)),
             ("Precursors in Stock", f"{n_prec_stock} / {n_prec}"),
@@ -395,6 +452,7 @@ def summarize_routes(record: dict[str, Any]) -> pd.DataFrame:
         meta = tree.get("metadata", {}) or {}
         row: dict[str, Any] = {
             "route_idx": idx,
+            "status": classify_route_status(tree),
             "is_solved": bool(meta.get("is_solved", False)),
             "state_score": scores.get("state score"),
             "stock_availability": scores.get("stock availability"),
@@ -602,13 +660,17 @@ def resolve_selected_smiles(
 def display_route_viewer(
     result: Optional[RouteLookupResult],
     csv_row: Optional[pd.Series] = None,
-    route_idx: int = 0,
+    route_idx: Optional[int] = None,
     interactive: bool = True,
     in_stock_colors: Optional[dict[bool, str]] = None,
     show_all: bool = True,
     on_route_change: Optional[Callable[[int], None]] = None,
 ) -> None:
-    """Display synthesis route visualization first, followed by target and routes tables."""
+    """Display synthesis route visualization first, followed by target and routes tables.
+
+    When ``route_idx`` is ``None``, automatically selects the first solved or
+    partially solved route (preferring partial routes over 0-step root nodes).
+    """
     from IPython.display import HTML, clear_output, display
 
     if result is None:
@@ -640,12 +702,25 @@ def display_route_viewer(
     def _render_single_route(idx: int) -> None:
         tree_dict = trees[idx]
         scores = tree_dict.get("scores", {}) or {}
-        meta = tree_dict.get("metadata", {}) or {}
-        solved_badge = (
-            "<span style='color:#15803d;font-weight:700;'>SOLVED</span>"
-            if meta.get("is_solved")
-            else "<span style='color:#c2410c;font-weight:700;'>UNSOLVED</span>"
+        status = classify_route_status(tree_dict)
+        n_in_stock = scores.get("number of pre-cursors in stock")
+        n_total = scores.get("number of pre-cursors")
+        stock_frac_str = (
+            f" &middot; {int(n_in_stock)}/{int(n_total)} precursors in stock"
+            if isinstance(n_in_stock, (int, float)) and isinstance(n_total, (int, float))
+            else ""
         )
+        if status == "solved":
+            status_badge = "<span style='color:#15803d;font-weight:700;'>SOLVED</span>"
+        elif status == "partially solved":
+            status_badge = (
+                "<span style='color:#d97706;font-weight:700;'>PARTIALLY SOLVED</span>"
+            )
+        else:
+            status_badge = (
+                "<span style='color:#c2410c;font-weight:700;'>UNSOLVED (0 steps)</span>"
+            )
+
         state_score = scores.get("state score")
         stock_avail = scores.get("stock availability")
         score_str = f"{state_score:.4f}" if isinstance(state_score, (int, float)) else "-"
@@ -653,14 +728,15 @@ def display_route_viewer(
 
         display(
             HTML(
-                f"<h4>Route #{idx} &mdash; {solved_badge} "
-                f"(state score: {score_str}, stock availability: {avail_str})</h4>"
+                f"<h4>Route #{idx} &mdash; {status_badge} "
+                f"(state score: {score_str}, stock availability: {avail_str}"
+                f"{stock_frac_str})</h4>"
                 f"<p style='font-size:0.9em;color:#444;'>"
                 f"Border legend: "
                 f"<span style='color:{colors.get(True, 'green')};font-weight:600;'>"
                 f"In stock ({colors.get(True, 'green')})</span> | "
                 f"<span style='color:{colors.get(False, 'orange')};font-weight:600;'>"
-                f"Not in stock ({colors.get(False, 'orange')})</span></p>"
+                f"Not in stock / unresolved leaf ({colors.get(False, 'orange')})</span></p>"
             )
         )
 
@@ -696,7 +772,8 @@ def display_route_viewer(
             ]
             display(rxn_df[display_cols])
 
-    clamped_idx = max(0, min(route_idx, len(trees) - 1))
+    default_idx = select_default_route_idx(trees) if route_idx is None else route_idx
+    clamped_idx = max(0, min(default_idx, len(trees) - 1))
     if on_route_change is not None:
         on_route_change(clamped_idx)
 
@@ -707,15 +784,22 @@ def display_route_viewer(
 
             options = []
             for i, row in routes_df.iterrows():
-                status = "SOLVED" if row.get("is_solved") else "UNSOLVED"
+                status_label = str(row.get("status", "unsolved")).upper()
                 sc = row.get("state_score")
                 sa = row.get("stock_availability")
                 nr = row.get("n_reactions")
+                n_in = row.get("precursors_in_stock")
+                n_tot = row.get("precursors_total")
+                stock_part = (
+                    f", in_stock={int(n_in)}/{int(n_tot)}"
+                    if pd.notna(n_in) and pd.notna(n_tot)
+                    else ""
+                )
                 label = (
-                    f"Route {int(row['route_idx'])} [{status}] | "
-                    f"steps={nr}, state={sc:.4f}, stock_avail={sa:.4f}"
+                    f"Route {int(row['route_idx'])} [{status_label}] | "
+                    f"steps={nr}{stock_part}, state={sc:.4f}, stock_avail={sa:.4f}"
                     if isinstance(sc, (int, float)) and isinstance(sa, (int, float))
-                    else f"Route {int(row['route_idx'])} [{status}]"
+                    else f"Route {int(row['route_idx'])} [{status_label}]"
                 )
                 options.append((label, int(row["route_idx"])))
 
@@ -723,7 +807,7 @@ def display_route_viewer(
                 options=options,
                 value=clamped_idx,
                 description="Route:",
-                layout=widgets.Layout(width="650px"),
+                layout=widgets.Layout(width="720px"),
             )
             out = widgets.Output()
 
@@ -887,7 +971,7 @@ class LiveRouteExplorer:
             display_route_viewer(
                 self.lookup_result,
                 csv_row=self.csv_row,
-                route_idx=0,
+                route_idx=None,
                 interactive=True,
                 in_stock_colors=self.in_stock_colors,
                 show_all=self.show_all,

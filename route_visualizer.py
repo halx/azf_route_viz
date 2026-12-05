@@ -29,6 +29,7 @@ from azf_route_utils import (
     DEFAULT_GRID_NAME,
     DEFAULT_IN_STOCK_COLORS,
     AiZynthOutputIndex,
+    classify_route_status,
     display_input_selectors,
     display_live_route_explorer,
     inspect_json_schema,
@@ -80,6 +81,9 @@ preview_df
 # retrosynthesis tree diagram refresh **automatically** right below the grid, followed by
 # precursor stock catalogs, reaction metadata, target summary, and stored routes.
 #
+# Partial (unresolved) routes are automatically surfaced ahead of 0-step root nodes,
+# annotated as **PARTIALLY SOLVED**, with non-stock leaf nodes framed in orange.
+#
 # The active selection is also kept in Python on `explorer`:
 # `explorer.selected_smiles`, `explorer.selection`, `explorer.lookup_result`, `explorer.route_idx`.
 
@@ -114,8 +118,14 @@ else:
     print(f"Active SMILES ({explorer.selection_source}): {explorer.selected_smiles}")
     print(f"All ticked checkboxes: {explorer.selection}")
     if explorer.lookup_result is not None:
+        route_status = (
+            classify_route_status(explorer.current_tree)
+            if explorer.current_tree is not None
+            else "none"
+        )
         print(
             f"Source: {explorer.lookup_result.source_file.name} | "
+            f"Status: {route_status} | "
             f"Solved: {explorer.lookup_result.is_solved} | "
             f"Route #{explorer.route_idx} of {len(explorer.lookup_result.trees)}"
         )

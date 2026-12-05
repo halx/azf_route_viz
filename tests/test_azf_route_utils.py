@@ -17,12 +17,14 @@ from azf_route_utils import (
     InputPathSelector,
     LiveRouteExplorer,
     canonicalize_smiles,
+    classify_route_status,
     extract_precursors_table,
     extract_reactions_table,
     inspect_json_schema,
     load_top_molecules,
     render_route_image,
     resolve_selected_smiles,
+    select_default_route_idx,
     select_mols2grid_columns,
     summarize_routes,
     summarize_target_record,
@@ -99,6 +101,58 @@ def _sample_solved_tree() -> dict:
                         "smiles": "Nc1ccccc1",
                         "is_chemical": True,
                         "in_stock": True,
+                    },
+                ],
+            }
+        ],
+    }
+
+
+def _sample_partial_tree() -> dict:
+    return {
+        "type": "mol",
+        "hide": False,
+        "smiles": "CC(=O)Nc1ccc(Br)cc1",
+        "is_chemical": True,
+        "in_stock": False,
+        "scores": {
+            "state score": 0.5226,
+            "number of reactions": 1,
+            "number of pre-cursors": 2,
+            "number of pre-cursors in stock": 1,
+            "reaction class membership": 1.0,
+            "stock availability": 0.14,
+        },
+        "metadata": {"created_at_iteration": 12, "is_solved": False},
+        "children": [
+            {
+                "type": "reaction",
+                "hide": False,
+                "smiles": "CC(=O)Nc1ccc(Br)cc1>>CC(=O)Cl.Nc1ccc(Br)cc1",
+                "is_reaction": True,
+                "metadata": {
+                    "classification": "2.1.1 Acylation",
+                    "policy_name": "uspto",
+                    "policy_probability": 0.35,
+                    "policy_probability_rank": 1,
+                    "library_occurence": 800,
+                    "template_code": 123,
+                    "template": "[C:1](=[O:2])-[N:3]>>[C:1](=[O:2])-Cl.[N:3]",
+                },
+                "children": [
+                    {
+                        "type": "mol",
+                        "hide": False,
+                        "smiles": "CC(=O)Cl",
+                        "is_chemical": True,
+                        "in_stock": True,
+                    },
+                    {
+                        "type": "mol",
+                        "hide": False,
+                        "smiles": "Nc1ccc(Br)cc1",
+                        "is_chemical": True,
+                        "in_stock": False,
                     },
                 ],
             }
@@ -459,6 +513,60 @@ def test_input_path_selector_widgets(tmp_path: Path, monkeypatch: pytest.MonkeyP
     assert sel2.is_ready is True
 
 
+def test_partial_route_classification_and_default_selection(tmp_path: Path) -> None:
+    solved = _sample_solved_tree()
+    partial = _sample_partial_tree()
+    unsolved_root = _sample_unsolved_tree()
+
+    assert classify_route_status(solved) == "solved"
+    assert classify_route_status(partial) == "partially solved"
+    assert classify_route_status(unsolved_root) == "unsolved (0 steps)"
+
+    # When tree 0 is 0-step root and tree 1 is a partial route, default selects tree 1
+    assert select_default_route_idx([unsolved_root, partial]) == 1
+    assert select_default_route_idx([solved, partial]) == 0
+    assert select_default_route_idx([unsolved_root]) == 0
+
+    # Verify LiveRouteExplorer auto-selects the partial route and renders it with orange non-stock leaf
+    rec_partial = {
+        "index": 0,
+        "target": "CC(=O)Nc1ccc(Br)cc1",
+        "is_solved": False,
+        "top_score": 0.0491,
+        "number_of_steps": 0,
+        "number_of_precursors": 1,
+        "number_of_precursors_in_stock": 0,
+        "stock_info": {"CC(=O)Cl": ["Enamine_BB"], "Nc1ccc(Br)cc1": []},
+        "trees": [unsolved_root, partial],
+    }
+    _write_azf_json(tmp_path / "output-1.json.gz", [rec_partial], gzipped=True)
+
+    df = pd.DataFrame(
+        [{"Rank": 1, "SMILES": "CC(=O)Nc1ccc(Br)cc1", "Score": 0.75, "step": 1}]
+    )
+    idx = AiZynthOutputIndex(tmp_path)
+    explorer = LiveRouteExplorer(df, idx, grid_name="test_partial_explorer")
+    explorer.display(show_initial=True)
+
+    assert explorer.route_idx == 1
+    assert explorer.current_tree is not None
+    assert classify_route_status(explorer.current_tree) == "partially solved"
+
+    summary_df = summarize_target_record(explorer.lookup_result)
+    summary_dict = dict(zip(summary_df["Field"], summary_df["Value"]))
+    assert "partially solved" in str(summary_dict["Route Status"])
+
+    routes_df = summarize_routes(rec_partial)
+    assert list(routes_df["status"]) == ["unsolved (0 steps)", "partially solved"]
+
+    prec_df = extract_precursors_table(partial, stock_info=rec_partial["stock_info"])
+    assert set(prec_df["in_stock"]) == {True, False}
+
+    img = render_route_image(partial, in_stock_colors={True: "green", False: "orange"})
+    assert isinstance(img, Image.Image)
+    assert img.width > 0 and img.height > 0
+
+
 def test_light_script_format_and_no_helper_defs() -> None:
     nb = jupytext.read(NOTEBOOK_PATH, fmt="py:light")
     code_cells = [c for c in nb.cells if c.cell_type == "code"]
@@ -521,3 +629,14 @@ def test_real_dataset_end_to_end() -> None:
     assert res_unsolved is not None
     assert res_unsolved.is_solved is False
     assert extract_reactions_table(res_unsolved.trees[0]).empty
+
+    # Unsolved top-20 molecule with partial routes (step=237: tree 0 is 0-step, trees 1+ are partial)
+    partial_row = top20[top20["step"] == 237].iloc[0]
+    res_partial = idx.find(partial_row["SMILES"], step_hint=237)
+    assert res_partial is not None
+    assert res_partial.is_solved is False
+    default_partial_idx = select_default_route_idx(res_partial.trees)
+    assert default_partial_idx >= 1
+    assert classify_route_status(res_partial.trees[default_partial_idx]) == "partially solved"
+    partial_img = render_route_image(res_partial.trees[default_partial_idx])
+    assert isinstance(partial_img, Image.Image) and partial_img.width > 100

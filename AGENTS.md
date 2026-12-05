@@ -23,7 +23,7 @@ Build and maintain a clean, interactive Jupyter notebook route visualizer for [A
 - `azf_route_utils.py`: Reusable library module containing:
   - CSV loading & top-N filtering (`load_top_molecules`, `select_mols2grid_columns`)
   - Multi-file JSON indexing & lookup (`AiZynthOutputIndex`, `RouteLookupResult`, `inspect_json_schema`)
-  - Metadata extractors (`summarize_target_record`, `summarize_routes`, `extract_precursors_table`, `extract_reactions_table`)
+  - Metadata extractors (`classify_route_status`, `select_default_route_idx`, `summarize_target_record`, `summarize_routes`, `extract_precursors_table`, `extract_reactions_table`)
   - Rendering & Jupyter display helpers (`InputPathSelector`, `display_input_selectors`, `render_route_image`, `display_mols2grid`, `resolve_selected_smiles`, `display_route_viewer`, `LiveRouteExplorer`, `display_live_route_explorer`)
 - `route_visualizer.py`: Jupytext `py:light` notebook containing only configuration, markdown documentation, and concise calls into `azf_route_utils`.
 - `tests/test_azf_route_utils.py`: Unit and integration tests run via `pytest`.
@@ -52,5 +52,6 @@ PYTHONPATH=/usr/local/src/azf_route_viz /data/miniforge3/envs/cazp/bin/jupytext 
 - [x] Create `route_visualizer.py` (`py:light`)
 - [x] Implement live tick-box selection updates (`LiveRouteExplorer` / `display_live_route_explorer`)
 - [x] Replace notebook path variables with `ipyfilechooser` widgets (`InputPathSelector` / `display_input_selectors`)
-- [x] Write and run `tests/test_azf_route_utils.py` (10/10 passing)
+- [x] Auto-surface partial routes annotated as `PARTIALLY SOLVED` with orange non-stock leaf nodes
+- [x] Write and run `tests/test_azf_route_utils.py` (11/11 passing)
 - [x] Verify end-to-end Jupytext notebook execution
