@@ -9,6 +9,7 @@ from __future__ import annotations
 import ast
 import gzip
 import json
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -977,3 +978,207 @@ def display_live_route_explorer(
     """Create and display a ``LiveRouteExplorer`` with live tick-box route updates."""
     explorer = LiveRouteExplorer(df, azf_index, **kwargs)
     return explorer.display(show_initial=show_initial)
+
+
+class InputPathSelector:
+    """Interactive ``ipyfilechooser`` widgets for REINVENT CSV and AiZynthFinder outputs.
+
+    Provides:
+    - ``csv_chooser``: file picker filtered to ``*.csv``
+    - ``azf_dir_chooser``: directory picker (``show_only_dirs=True``) for batch JSON outputs
+    - Live status indicator summarizing selected paths and detected batch JSON file count
+    - Automatic sibling lookup: when a CSV is chosen and no output directory is selected yet,
+      auto-selects a sibling ``reinvent-aizynthfinder-outputs`` directory if present.
+    """
+
+    def __init__(
+        self,
+        initial_csv: Optional[str | Path] = None,
+        initial_azf_dir: Optional[str | Path] = None,
+        start_dir: Optional[str | Path] = None,
+        width: str = "650px",
+    ) -> None:
+        import ipywidgets as widgets
+        from ipyfilechooser import FileChooser
+
+        # Optional environment-variable defaults (useful for automated/headless runs)
+        if initial_csv is None and os.environ.get("AZF_CSV_PATH"):
+            initial_csv = os.environ["AZF_CSV_PATH"]
+        if initial_azf_dir is None and os.environ.get("AZF_OUTPUT_DIR"):
+            initial_azf_dir = os.environ["AZF_OUTPUT_DIR"]
+
+        fallback_dir = Path(start_dir).expanduser() if start_dir else Path.cwd()
+        if not fallback_dir.is_dir():
+            fallback_dir = Path.cwd()
+
+        csv_start_dir = fallback_dir
+        csv_filename = ""
+        csv_select_default = False
+        if initial_csv is not None:
+            p = Path(initial_csv).expanduser()
+            if p.is_file():
+                csv_start_dir = p.parent
+                csv_filename = p.name
+                csv_select_default = True
+            elif p.parent.is_dir():
+                csv_start_dir = p.parent
+
+        azf_start_dir = csv_start_dir
+        azf_select_default = False
+        if initial_azf_dir is not None:
+            d = Path(initial_azf_dir).expanduser()
+            if d.is_dir():
+                azf_start_dir = d
+                azf_select_default = True
+        elif csv_select_default:
+            sibling = csv_start_dir / "reinvent-aizynthfinder-outputs"
+            if sibling.is_dir():
+                azf_start_dir = sibling
+                azf_select_default = True
+
+        self.csv_chooser = FileChooser(
+            path=str(csv_start_dir),
+            filename=csv_filename,
+            title="<b>REINVENT Stage CSV file:</b>",
+            filter_pattern="*.csv",
+            select_default=csv_select_default,
+            layout=widgets.Layout(width=width),
+        )
+        self.azf_dir_chooser = FileChooser(
+            path=str(azf_start_dir),
+            title="<b>AiZynthFinder JSON output directory:</b>",
+            show_only_dirs=True,
+            select_default=azf_select_default,
+            layout=widgets.Layout(width=width),
+        )
+        self._auto_filled_azf_dir: Optional[Path] = (
+            azf_start_dir if (azf_select_default and initial_azf_dir is None) else None
+        )
+        self.status = widgets.HTML()
+        self.widget = widgets.VBox(
+            [self.csv_chooser, self.azf_dir_chooser, self.status]
+        )
+
+        self.csv_chooser.register_callback(self._on_csv_selected)
+        self.azf_dir_chooser.register_callback(self._on_azf_dir_selected)
+        self._refresh_status()
+
+    @property
+    def csv_path(self) -> Optional[Path]:
+        """Return the selected REINVENT CSV path, or ``None`` if not yet chosen."""
+        sel = self.csv_chooser.selected
+        return Path(sel) if sel else None
+
+    @property
+    def azf_output_dir(self) -> Optional[Path]:
+        """Return the selected AiZynthFinder output directory, or ``None``."""
+        sel = self.azf_dir_chooser.selected
+        return Path(sel) if sel else None
+
+    @property
+    def is_ready(self) -> bool:
+        """Return True when both a valid CSV file and output directory are selected."""
+        csv_p = self.csv_path
+        azf_d = self.azf_output_dir
+        return bool(csv_p and csv_p.is_file() and azf_d and azf_d.is_dir())
+
+    def require_paths(self) -> tuple[Path, Path]:
+        """Validate and return ``(csv_path, azf_output_dir)``."""
+        csv_p = self.csv_path
+        azf_d = self.azf_output_dir
+        if csv_p is None or not csv_p.is_file():
+            raise ValueError(
+                "Please select a valid REINVENT CSV file in the file chooser widget above."
+            )
+        if azf_d is None or not azf_d.is_dir():
+            raise ValueError(
+                "Please select a valid AiZynthFinder JSON output directory in the directory chooser widget above."
+            )
+        return csv_p, azf_d
+
+    def _count_json_files(self, directory: Path) -> int:
+        return sum(
+            1
+            for p in directory.iterdir()
+            if p.is_file()
+            and (p.name.endswith(".json.gz") or p.name.endswith(".json"))
+        )
+
+    def _on_csv_selected(self, chooser: Any) -> None:
+        csv_p = self.csv_path
+        if csv_p is not None and csv_p.is_file():
+            current_azf = self.azf_output_dir
+            should_auto = (
+                current_azf is None
+                or (
+                    self._auto_filled_azf_dir is not None
+                    and current_azf.resolve() == self._auto_filled_azf_dir.resolve()
+                )
+            )
+            if should_auto:
+                sibling = csv_p.parent / "reinvent-aizynthfinder-outputs"
+                if sibling.is_dir():
+                    self.azf_dir_chooser.reset(path=str(sibling))
+                    # Apply selection state on the chooser
+                    self.azf_dir_chooser._apply_selection()
+                    self._auto_filled_azf_dir = sibling
+        self._refresh_status()
+
+    def _on_azf_dir_selected(self, chooser: Any) -> None:
+        self._auto_filled_azf_dir = None
+        self._refresh_status()
+
+    def _refresh_status(self) -> None:
+        csv_p = self.csv_path
+        azf_d = self.azf_output_dir
+        parts: list[str] = []
+
+        if csv_p is None:
+            parts.append("CSV: <em>not selected</em>")
+        elif csv_p.is_file():
+            parts.append(f"CSV: <code style='color:#15803d;'>{csv_p}</code>")
+        else:
+            parts.append(f"CSV: <code style='color:#b91c1c;'>{csv_p} (not found)</code>")
+
+        if azf_d is None:
+            parts.append("AiZynthFinder outputs: <em>not selected</em>")
+        elif azf_d.is_dir():
+            n_json = self._count_json_files(azf_d)
+            color = "#15803d" if n_json > 0 else "#c2410c"
+            parts.append(
+                f"AiZynthFinder outputs: <code style='color:{color};'>{azf_d}</code> "
+                f"({n_json} JSON file(s) found)"
+            )
+        else:
+            parts.append(
+                f"AiZynthFinder outputs: <code style='color:#b91c1c;'>{azf_d} (not found)</code>"
+            )
+
+        self.status.value = (
+            "<div style='font-size:0.9em;margin-top:4px;line-height:1.5;'>"
+            + "<br>".join(parts)
+            + "</div>"
+        )
+
+    def display(self) -> "InputPathSelector":
+        """Render the file and directory selector widgets in Jupyter."""
+        from IPython.display import display
+
+        display(self.widget)
+        return self
+
+
+def display_input_selectors(
+    initial_csv: Optional[str | Path] = None,
+    initial_azf_dir: Optional[str | Path] = None,
+    start_dir: Optional[str | Path] = None,
+    width: str = "650px",
+) -> InputPathSelector:
+    """Create and display interactive ``ipyfilechooser`` widgets for notebook inputs."""
+    selector = InputPathSelector(
+        initial_csv=initial_csv,
+        initial_azf_dir=initial_azf_dir,
+        start_dir=start_dir,
+        width=width,
+    )
+    return selector.display()

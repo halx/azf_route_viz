@@ -15,6 +15,7 @@ dependencies = [
     "rdkit",
     "pillow",
     "ipywidgets",
+    "ipyfilechooser>=0.6",
     "jupyter",
     "jupytext",
 ]

@@ -14,6 +14,7 @@ from PIL import Image
 
 from azf_route_utils import (
     AiZynthOutputIndex,
+    InputPathSelector,
     LiveRouteExplorer,
     canonicalize_smiles,
     extract_precursors_table,
@@ -417,6 +418,45 @@ def test_live_route_explorer_selection_updates(tmp_path: Path) -> None:
     assert explorer.selected_smiles is None
     assert explorer.lookup_result is None
     assert explorer.current_tree is None
+
+
+def test_input_path_selector_widgets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("AZF_CSV_PATH", raising=False)
+    monkeypatch.delenv("AZF_OUTPUT_DIR", raising=False)
+
+    # Empty initial selector
+    empty_sel = InputPathSelector(start_dir=tmp_path)
+    assert empty_sel.csv_path is None
+    assert empty_sel.azf_output_dir is None
+    assert empty_sel.is_ready is False
+    with pytest.raises(ValueError):
+        empty_sel.require_paths()
+
+    # Run directory with CSV and sibling reinvent-aizynthfinder-outputs
+    run_dir = tmp_path / "run1"
+    azf_dir = run_dir / "reinvent-aizynthfinder-outputs"
+    azf_dir.mkdir(parents=True)
+    csv_file = run_dir / "stage1_1.csv"
+    pd.DataFrame([{"SMILES": "CCO", "Score": 0.9, "SMILES_state": 1, "step": 1}]).to_csv(
+        csv_file, index=False
+    )
+    _write_azf_json(azf_dir / "output-1.json.gz", [], gzipped=True)
+
+    sel = InputPathSelector(initial_csv=csv_file)
+    assert sel.is_ready is True
+    assert sel.csv_path == csv_file
+    assert sel.azf_output_dir == azf_dir
+    assert sel.require_paths() == (csv_file, azf_dir)
+    assert "1 JSON file(s) found" in sel.status.value
+
+    # Callback auto-detects sibling output dir when choosing a CSV from scratch
+    sel2 = InputPathSelector(start_dir=run_dir)
+    sel2.csv_chooser.reset(path=str(run_dir), filename="stage1_1.csv")
+    sel2.csv_chooser._show_dialog()
+    sel2.csv_chooser._on_select_click(None)
+    assert sel2.csv_path == csv_file
+    assert sel2.azf_output_dir == azf_dir
+    assert sel2.is_ready is True
 
 
 def test_light_script_format_and_no_helper_defs() -> None:

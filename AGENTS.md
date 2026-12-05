@@ -15,7 +15,8 @@ Build and maintain a clean, interactive Jupyter notebook route visualizer for [A
 ## Environment & Tooling
 
 - **Conda environment**: `cazp` (`/data/miniforge3/envs/cazp`)
-- **Key libraries**: `aizynthfinder`, `rxnutils`, `rdkit`, `pandas`, `mols2grid`, `ipywidgets`, `jupytext`, `jupyter`, `PIL`, `pytest`
+- **Key libraries**: `aizynthfinder`, `rxnutils`, `rdkit`, `pandas`, `mols2grid`, `ipywidgets`, `ipyfilechooser`, `jupytext`, `jupyter`, `PIL`, `pytest`
+- **Git workflow**: Defer any `git push` until explicitly asked by the user.
 
 ## Architecture & Conventions
 
@@ -23,7 +24,7 @@ Build and maintain a clean, interactive Jupyter notebook route visualizer for [A
   - CSV loading & top-N filtering (`load_top_molecules`, `select_mols2grid_columns`)
   - Multi-file JSON indexing & lookup (`AiZynthOutputIndex`, `RouteLookupResult`, `inspect_json_schema`)
   - Metadata extractors (`summarize_target_record`, `summarize_routes`, `extract_precursors_table`, `extract_reactions_table`)
-  - Rendering & Jupyter display helpers (`render_route_image`, `display_mols2grid`, `resolve_selected_smiles`, `display_route_viewer`, `LiveRouteExplorer`, `display_live_route_explorer`)
+  - Rendering & Jupyter display helpers (`InputPathSelector`, `display_input_selectors`, `render_route_image`, `display_mols2grid`, `resolve_selected_smiles`, `display_route_viewer`, `LiveRouteExplorer`, `display_live_route_explorer`)
 - `route_visualizer.py`: Jupytext `py:light` notebook containing only configuration, markdown documentation, and concise calls into `azf_route_utils`.
 - `tests/test_azf_route_utils.py`: Unit and integration tests run via `pytest`.
 - `pyproject.toml`: Minimal pytest configuration (`pythonpath = ["."]`, `testpaths = ["tests"]`).
@@ -50,5 +51,6 @@ PYTHONPATH=/usr/local/src/azf_route_viz /data/miniforge3/envs/cazp/bin/jupytext 
 - [x] Implement `azf_route_utils.py`
 - [x] Create `route_visualizer.py` (`py:light`)
 - [x] Implement live tick-box selection updates (`LiveRouteExplorer` / `display_live_route_explorer`)
-- [x] Write and run `tests/test_azf_route_utils.py` (9/9 passing)
+- [x] Replace notebook path variables with `ipyfilechooser` widgets (`InputPathSelector` / `display_input_selectors`)
+- [x] Write and run `tests/test_azf_route_utils.py` (10/10 passing)
 - [x] Verify end-to-end Jupytext notebook execution

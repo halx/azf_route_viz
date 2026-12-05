@@ -56,11 +56,11 @@ pip install --no-deps -e .
    ```bash
    jupytext --to ipynb route_visualizer.py
    ```
-3. In **Section 1 (Configuration)**, set:
-   - `CSV_PATH`: path to your REINVENT stage CSV (e.g. `stage1_1.csv`)
-   - `AZF_OUTPUT_DIR`: path to the directory containing AiZynthFinder batch outputs (`output-*.json.gz` or `*.json`)
-   - `TOP_N`: number of top-scoring unique valid molecules to display
-4. Run the cells and tick any molecule checkbox in the `mols2grid` widget — the synthesis route, route selector dropdown, precursor availability table, and reaction metadata refresh automatically below the grid.
+3. In **Section 1 (Select Input Files & Display Options)**, use the interactive `ipyfilechooser` widgets to select:
+   - Your REINVENT stage CSV file (`*.csv`)
+   - The directory containing AiZynthFinder batch JSON outputs (`output-*.json.gz` or `*.json`; auto-detected if a sibling `reinvent-aizynthfinder-outputs/` folder exists next to the CSV)
+   - Optionally adjust `TOP_N` (default `50`)
+4. Run Sections 2–3 and tick any molecule checkbox in the `mols2grid` widget — the interactive route selector and retrosynthesis tree diagram refresh automatically right below the grid, followed by precursor availability, reaction metadata, target summary, and stored routes.
 5. In downstream cells, you can inspect or export the active selection programmatically:
    ```python
    explorer.selected_smiles
