@@ -7,6 +7,8 @@ name = "azf-route-viz"
 version = "0.1.0"
 description = "Interactive Jupyter light-script route visualizer for AiZynthFinder outputs from REINVENT runs"
 readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
 dependencies = [
     "aizynthfinder>=4.0",
