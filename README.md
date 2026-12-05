@@ -4,14 +4,16 @@ Interactive Jupyter notebook (in [Jupytext](https://jupytext.readthedocs.io/) `p
 
 ## Features
 
-- **REINVENT CSV Filtering**: Loads a REINVENT stage CSV (e.g. `stage1_1.csv`), excludes invalid molecules (`SMILES_state == 0`), sorts by `Score` descending, deduplicates by `SMILES` keeping the highest-scoring row, and selects the top `N`.
-- **Live `mols2grid` Selection**: Displays top-scoring molecules in an interactive `mols2grid` grid. Ticking or unticking checkboxes updates the synthesis route viewer **live** via `mols2grid`'s `MolGridWidget` (`anywidget`) and keeps Python state synced on `explorer` (`explorer.selected_smiles`, `explorer.selection`, `explorer.lookup_result`, `explorer.route_idx`).
+- **Interactive Input Selection**: Pick your REINVENT stage CSV (`*.csv`) and AiZynthFinder JSON output directory with `ipyfilechooser` widgets (automatically detecting a sibling `reinvent-aizynthfinder-outputs/` folder when present).
+- **REINVENT CSV Filtering**: Excludes invalid molecules (`SMILES_state == 0`), sorts by `Score` descending, deduplicates by `SMILES` keeping the highest-scoring row, and selects the top `N`.
+- **Live `mols2grid` Selection**: Displays top-scoring molecules in an interactive `mols2grid` grid. Ticking or unticking checkboxes updates the synthesis route viewer **live** right below the grid via `mols2grid`'s `MolGridWidget` (`anywidget`) and keeps Python state synced on `explorer` (`explorer.selected_smiles`, `explorer.selection`, `explorer.lookup_result`, `explorer.route_idx`).
 - **Multi-File Batch JSON Lookup**: Searches per-batch AiZynthFinder outputs (`output-*.json.gz` or `.json`, pandas `orient="table"` format) using a fast path (`output-{step}.json.gz` when CSV `step` is known) with a lazily cached full-directory index and RDKit canonical-SMILES fallback.
-- **Route & Metadata Visualization**: Renders synthesis trees via `aizynthfinder.reactiontree.ReactionTree.to_image()` alongside:
-  - Target-level search metrics (`is_solved`, `top_score`, search/solution timing, MCTS node/route counts, policy counts, profiling)
-  - Comparison table of all stored routes (`state score`, `stock availability`, step/precursor counts, solved status) with an interactive route dropdown
+- **Route & Metadata Visualization**: Renders synthesis trees via `aizynthfinder.reactiontree.ReactionTree.to_image()` directly beneath `mols2grid`, including:
+  - Interactive route selector dropdown across all stored routes
+  - Automatic display of partial (unresolved) routes ahead of 0-step root nodes, annotated as **`PARTIALLY SOLVED`**, with in-stock precursors framed in green and non-stock / unresolved leaf nodes framed in orange
   - Precursor starting materials joined with `stock_info` catalogs (e.g. `Enamine_BB`, `Wuxi`, `zinc`)
   - Per-step reaction template metadata (`classification`, `policy_name`, `policy_probability`, rank, `library_occurence`, template SMARTS)
+  - Target-level search metrics (`Route Status`, `is_solved`, `top_score`, search/solution timing, MCTS node/route counts, policy counts, profiling) and a comparison table of all stored routes (`status`, `state_score`, `stock_availability`, step/precursor counts)
 - **Clean Separation**: All reusable code lives in `azf_route_utils.py`, keeping `route_visualizer.py` concise and readable in Jupytext `py:light` format.
 
 ## Repository Layout
@@ -24,6 +26,7 @@ azf_route_viz/
 │   └── test_azf_route_utils.py  # Unit and integration tests
 ├── pyproject.toml               # Package metadata, dependencies, and pytest config
 ├── AGENTS.md                    # Project goals, JSON schema notes, and conventions
+├── LICENSE                      # Apache License 2.0
 └── README.md
 ```
 
@@ -61,6 +64,7 @@ pip install --no-deps -e .
    - The directory containing AiZynthFinder batch JSON outputs (`output-*.json.gz` or `*.json`; auto-detected if a sibling `reinvent-aizynthfinder-outputs/` folder exists next to the CSV)
    - Optionally adjust `TOP_N` (default `50`)
 4. Run Sections 2–3 and tick any molecule checkbox in the `mols2grid` widget — the interactive route selector and retrosynthesis tree diagram refresh automatically right below the grid, followed by precursor availability, reaction metadata, target summary, and stored routes.
+   - When a molecule is not fully solved but has partial retrosynthesis routes, the first partial route is surfaced automatically and annotated as **`PARTIALLY SOLVED`** with orange non-stock leaf nodes.
 5. In downstream cells, you can inspect or export the active selection programmatically:
    ```python
    explorer.selected_smiles
@@ -75,8 +79,15 @@ pip install --no-deps -e .
 pytest -v tests/test_azf_route_utils.py
 ```
 
-To verify end-to-end Jupytext conversion and headless notebook execution:
+To verify end-to-end Jupytext conversion and headless notebook execution (optionally pre-selecting inputs via `AZF_CSV_PATH` and `AZF_OUTPUT_DIR`):
 
 ```bash
 PYTHONPATH=. jupytext --to ipynb --execute --output /tmp/route_visualizer_test.ipynb route_visualizer.py
+
+PYTHONPATH=. AZF_CSV_PATH=/path/to/stage1_1.csv AZF_OUTPUT_DIR=/path/to/reinvent-aizynthfinder-outputs \
+  jupytext --to ipynb --execute --output /tmp/route_visualizer_test.ipynb route_visualizer.py
 ```
+
+## License
+
+Licensed under the Apache License, Version 2.0 — see [LICENSE](LICENSE).
