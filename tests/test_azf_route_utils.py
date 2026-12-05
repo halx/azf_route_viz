@@ -18,14 +18,17 @@ from azf_route_utils import (
     LiveRouteExplorer,
     canonicalize_smiles,
     classify_route_status,
+    collect_global_statistics,
     extract_precursors_table,
     extract_reactions_table,
     inspect_json_schema,
     load_top_molecules,
+    plot_global_statistics,
     render_route_image,
     resolve_selected_smiles,
     select_default_route_idx,
     select_mols2grid_columns,
+    summarize_global_statistics,
     summarize_routes,
     summarize_target_record,
 )
@@ -567,6 +570,88 @@ def test_partial_route_classification_and_default_selection(tmp_path: Path) -> N
     assert img.width > 0 and img.height > 0
 
 
+def test_global_statistics_collection_summary_and_plotting(tmp_path: Path) -> None:
+    import matplotlib.pyplot as plt
+
+    rec_solved = {
+        "index": 0,
+        "target": "CC(=O)Nc1ccccc1",
+        "is_solved": True,
+        "top_score": 0.994,
+        "number_of_steps": 1,
+        "number_of_precursors": 2,
+        "number_of_precursors_in_stock": 2,
+        "number_of_routes": 2,
+        "number_of_solved_routes": 1,
+        "first_solution_iteration": 7,
+        "search_time": 1.5,
+        "first_solution_time": 0.4,
+        "profiling": {"iterations": 100},
+        "trees": [_sample_solved_tree()],
+    }
+    rec_partial = {
+        "index": 1,
+        "target": "CC(=O)Nc1ccc(Br)cc1",
+        "is_solved": False,
+        "top_score": 0.0491,
+        "number_of_steps": 0,
+        "number_of_precursors": 1,
+        "number_of_precursors_in_stock": 0,
+        "number_of_routes": 2,
+        "number_of_solved_routes": 0,
+        "first_solution_iteration": 0,
+        "search_time": 1.1,
+        "first_solution_time": 0.0,
+        "profiling": {"iterations": 100},
+        "trees": [_sample_unsolved_tree(), _sample_partial_tree()],
+    }
+    rec_unsolved = {
+        "index": 0,
+        "target": "CCO",
+        "is_solved": False,
+        "top_score": 0.0491,
+        "number_of_steps": 0,
+        "number_of_precursors": 1,
+        "number_of_precursors_in_stock": 0,
+        "number_of_routes": 1,
+        "number_of_solved_routes": 0,
+        "first_solution_iteration": 0,
+        "search_time": 0.8,
+        "first_solution_time": 0.0,
+        "profiling": {"iterations": 100},
+        "trees": [_sample_unsolved_tree()],
+    }
+    _write_azf_json(tmp_path / "output-1.json.gz", [rec_solved, rec_partial], gzipped=True)
+    _write_azf_json(tmp_path / "output-2.json", [rec_unsolved], gzipped=False)
+
+    stats_df = collect_global_statistics(tmp_path)
+    assert len(stats_df) == 3
+    assert set(stats_df["status"]) == {"solved", "partially solved", "unsolved"}
+    # Partial record with 0-step tree[0] and 1-step tree[1] reports n_steps == 1
+    partial_row = stats_df[stats_df["status"] == "partially solved"].iloc[0]
+    assert partial_row["n_steps"] == 1
+
+    status_df, numeric_df = summarize_global_statistics(stats_df)
+    assert len(status_df) == 4  # 3 statuses + Total / All
+    assert int(status_df.loc[status_df["Status"] == "Total / All", "Targets"].iloc[0]) == 3
+    assert int(status_df.loc[status_df["Status"] == "Fully solved", "Targets"].iloc[0]) == 1
+    assert int(status_df.loc[status_df["Status"] == "Partially solved", "Targets"].iloc[0]) == 1
+    assert int(status_df.loc[status_df["Status"] == "Unsolved (0 steps)", "Targets"].iloc[0]) == 1
+    assert "Needed iterations to 1st solution (solved)" in set(numeric_df["Metric"])
+
+    fig = plot_global_statistics(stats_df)
+    assert len(fig.axes) == 4
+    out_png = tmp_path / "global_stats.png"
+    fig.savefig(out_png)
+    plt.close(fig)
+    assert out_png.is_file() and out_png.stat().st_size > 0
+
+    # Edge case: 0 solved targets still plots cleanly
+    fig_unsolved = plot_global_statistics(stats_df[stats_df["status"] != "solved"])
+    assert len(fig_unsolved.axes) == 4
+    plt.close(fig_unsolved)
+
+
 def test_light_script_format_and_no_helper_defs() -> None:
     nb = jupytext.read(NOTEBOOK_PATH, fmt="py:light")
     code_cells = [c for c in nb.cells if c.cell_type == "code"]
@@ -640,3 +725,11 @@ def test_real_dataset_end_to_end() -> None:
     assert classify_route_status(res_partial.trees[default_partial_idx]) == "partially solved"
     partial_img = render_route_image(res_partial.trees[default_partial_idx])
     assert isinstance(partial_img, Image.Image) and partial_img.width > 100
+
+    # Global statistics across all real batch JSON files
+    stats_df = collect_global_statistics(idx)
+    assert len(stats_df) > 20000
+    assert set(stats_df["status"]) == {"solved", "partially solved", "unsolved"}
+    status_df, numeric_df = summarize_global_statistics(stats_df)
+    assert int(status_df.loc[status_df["Status"] == "Total / All", "Targets"].iloc[0]) == len(stats_df)
+    assert not numeric_df.empty

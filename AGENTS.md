@@ -12,11 +12,12 @@ Build and maintain a clean, interactive Jupyter notebook route visualizer for [A
 5. **Interactive molecule selection (live-update)**: Visualize top `N` scorers with `mols2grid`; ticking any checkbox updates the synthesis route viewer live via `MolGrid.widget.observe(..., names=["selection"])` and keeps Python state (`explorer.selected_smiles`, `explorer.lookup_result`, `explorer.route_idx`, `explorer.selection`) synced, with optional manual SMILES override.
 6. **Multi-file AiZynthFinder JSON lookup**: Look up the chosen SMILES across per-batch AiZynthFinder output files (`output-*.json.gz` or `.json`, e.g., `reinvent-aizynthfinder-outputs/`).
 7. **Route & metadata visualization**: Render the route selector and `aizynthfinder.reactiontree.ReactionTree` diagram **immediately below `mols2grid`**, followed by precursor stock catalogs, per-step reaction metadata, target-level search stats, and stored routes comparison. Partial (unresolved) routes are automatically surfaced ahead of 0-step root nodes, annotated as **`PARTIALLY SOLVED`**, with non-stock leaf nodes framed in orange (and in-stock precursors in green).
+8. **Global statistics across all batch JSON files**: Summarize and plot run-wide statistics across all AiZynthFinder output files (unsolved vs partially solved vs fully solved breakdown, histogram of reaction steps, state score distribution, and needed iteration steps to first solution).
 
 ## Environment & Tooling
 
 - **Conda environment**: `cazp` (`/data/miniforge3/envs/cazp`)
-- **Key libraries**: `aizynthfinder`, `rxnutils` (`reaction-utils`), `rdkit`, `pandas`, `mols2grid`, `ipywidgets`, `ipyfilechooser`, `jupytext`, `jupyter`, `PIL` (`pillow`), `pytest`
+- **Key libraries**: `aizynthfinder`, `rxnutils` (`reaction-utils`), `rdkit`, `pandas`, `numpy`, `matplotlib`, `mols2grid`, `ipywidgets`, `ipyfilechooser`, `jupytext`, `jupyter`, `PIL` (`pillow`), `pytest`
 - **Repository**: `https://github.com/halx/azf_route_viz` (`origin -> git@github.com:halx/azf_route_viz.git`, Apache-2.0 license)
 - **Git workflow**: Defer any `git push` until explicitly asked by the user.
 
@@ -27,6 +28,7 @@ Build and maintain a clean, interactive Jupyter notebook route visualizer for [A
   - Multi-file JSON indexing & lookup (`AiZynthOutputIndex`, `RouteLookupResult`, `inspect_json_schema`)
   - Metadata extractors (`classify_route_status`, `select_default_route_idx`, `summarize_target_record`, `summarize_routes`, `extract_precursors_table`, `extract_reactions_table`)
   - Rendering & Jupyter display helpers (`InputPathSelector`, `display_input_selectors`, `render_route_image`, `display_mols2grid`, `resolve_selected_smiles`, `display_route_viewer`, `LiveRouteExplorer`, `display_live_route_explorer`)
+  - Global batch statistics & plotting (`collect_global_statistics`, `summarize_global_statistics`, `plot_global_statistics`, `display_global_statistics`)
 - `route_visualizer.py`: Jupytext `py:light` notebook containing only configuration, markdown documentation, and concise calls into `azf_route_utils`.
 - `tests/test_azf_route_utils.py`: Unit and integration tests run via `pytest`.
 - `pyproject.toml`: PEP 621 package metadata (`azf-route-viz`, Apache-2.0 license, runtime + `dev` dependencies, `setuptools` `py-modules = ["azf_route_utils"]`, and pytest configuration).
@@ -63,6 +65,7 @@ PYTHONPATH=/usr/local/src/azf_route_viz \
 - [x] Implement live tick-box selection updates (`LiveRouteExplorer` / `display_live_route_explorer`) with route diagram directly below `mols2grid`
 - [x] Replace notebook path variables with `ipyfilechooser` widgets (`InputPathSelector` / `display_input_selectors`)
 - [x] Auto-surface partial routes annotated as `PARTIALLY SOLVED` with orange non-stock leaf nodes
-- [x] Write and run `tests/test_azf_route_utils.py` (11/11 passing)
+- [x] Add global statistics tables & 2x2 matplotlib dashboard across all batch JSON files
+- [x] Write and run `tests/test_azf_route_utils.py` (12/12 passing)
 - [x] Verify end-to-end Jupytext notebook execution
 - [x] Publish repository to `https://github.com/halx/azf_route_viz`

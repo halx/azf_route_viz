@@ -1266,3 +1266,464 @@ def display_input_selectors(
         width=width,
     )
     return selector.display()
+
+
+# ---------------------------------------------------------------------------
+# Global statistics across all AiZynthFinder batch JSON outputs
+# ---------------------------------------------------------------------------
+
+STATUS_ORDER: tuple[str, str, str] = ("solved", "partially solved", "unsolved")
+STATUS_LABELS: dict[str, str] = {
+    "solved": "Fully solved",
+    "partially solved": "Partially solved",
+    "unsolved": "Unsolved (0 steps)",
+}
+STATUS_COLORS: dict[str, str] = {
+    "solved": "#15803d",
+    "partially solved": "#d97706",
+    "unsolved": "#b91c1c",
+}
+
+
+def collect_global_statistics(
+    source: str | Path | AiZynthOutputIndex,
+) -> pd.DataFrame:
+    """Scan all AiZynthFinder JSON files and collect per-target global statistics.
+
+    Each target record is classified as:
+    - ``'solved'``: ``record['is_solved']`` is True
+    - ``'partially solved'``: not solved, with >=1 stored tree having >=1 reaction step
+    - ``'unsolved'``: not solved and no reaction steps in any stored tree
+
+    The representative route for ``n_steps`` and ``stock_availability`` is chosen via
+    :func:`select_default_route_idx` so partial routes are counted accurately even when
+    ``StateScorer`` places a 0-step root node at ``trees[0]``.
+    """
+    index = (
+        source
+        if isinstance(source, AiZynthOutputIndex)
+        else AiZynthOutputIndex(source)
+    )
+
+    rows: list[dict[str, Any]] = []
+    for path in index.files:
+        payload = _open_json_file(path)
+        for rec in payload.get("data", []):
+            trees = rec.get("trees") or []
+            is_solved = bool(rec.get("is_solved", False))
+
+            n_stored_solved = 0
+            n_stored_partial = 0
+            n_stored_unsolved = 0
+            for tr in trees:
+                tr_status = classify_route_status(tr)
+                if tr_status == "solved":
+                    n_stored_solved += 1
+                elif tr_status == "partially solved":
+                    n_stored_partial += 1
+                else:
+                    n_stored_unsolved += 1
+
+            rep_steps = 0
+            rep_stock_avail: Optional[float] = None
+            rep_created_iter = 0
+            rep_prec_in_stock = int(rec.get("number_of_precursors_in_stock", 0) or 0)
+            rep_prec_total = int(rec.get("number_of_precursors", 0) or 0)
+
+            if trees:
+                rep_tree = trees[select_default_route_idx(trees)]
+                rep_scores = rep_tree.get("scores") or {}
+                rep_meta = rep_tree.get("metadata") or {}
+                rep_steps = _count_tree_reactions(rep_tree)
+                if isinstance(rep_scores.get("stock availability"), (int, float)):
+                    rep_stock_avail = float(rep_scores["stock availability"])
+                if isinstance(rep_meta.get("created_at_iteration"), (int, float)):
+                    rep_created_iter = int(rep_meta["created_at_iteration"])
+                if isinstance(rep_scores.get("number of pre-cursors in stock"), (int, float)):
+                    rep_prec_in_stock = int(rep_scores["number of pre-cursors in stock"])
+                if isinstance(rep_scores.get("number of pre-cursors"), (int, float)):
+                    rep_prec_total = int(rep_scores["number of pre-cursors"])
+
+            if is_solved:
+                status = "solved"
+            elif n_stored_partial > 0:
+                status = "partially solved"
+            else:
+                status = "unsolved"
+
+            prof = rec.get("profiling") or {}
+            rows.append(
+                {
+                    "source_file": path.name,
+                    "target": rec.get("target", ""),
+                    "status": status,
+                    "is_solved": is_solved,
+                    "n_steps": rep_steps,
+                    "record_steps": int(rec.get("number_of_steps", 0) or 0),
+                    "state_score": float(rec.get("top_score", 0.0) or 0.0),
+                    "stock_availability": rep_stock_avail,
+                    "precursors_in_stock": rep_prec_in_stock,
+                    "precursors_total": rep_prec_total,
+                    "n_routes_total": int(rec.get("number_of_routes", 0) or 0),
+                    "n_routes_solved": int(rec.get("number_of_solved_routes", 0) or 0),
+                    "n_stored_trees": len(trees),
+                    "n_stored_solved": n_stored_solved,
+                    "n_stored_partial": n_stored_partial,
+                    "n_stored_unsolved": n_stored_unsolved,
+                    "first_solution_iteration": int(
+                        rec.get("first_solution_iteration", 0) or 0
+                    ),
+                    "best_route_iteration": rep_created_iter,
+                    "total_iterations": int(prof.get("iterations", 0) or 0),
+                    "search_time": float(rec.get("search_time", 0.0) or 0.0),
+                    "first_solution_time": float(
+                        rec.get("first_solution_time", 0.0) or 0.0
+                    ),
+                }
+            )
+
+    return pd.DataFrame(rows)
+
+
+def summarize_global_statistics(
+    stats_df: pd.DataFrame,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Build status breakdown and numeric distribution summary tables from ``stats_df``.
+
+    Returns ``(status_summary_df, numeric_summary_df)``.
+    """
+    if stats_df.empty:
+        return pd.DataFrame(), pd.DataFrame()
+
+    total_targets = len(stats_df)
+    total_stored_routes = int(stats_df["n_stored_trees"].sum())
+    route_col_map = {
+        "solved": "n_stored_solved",
+        "partially solved": "n_stored_partial",
+        "unsolved": "n_stored_unsolved",
+    }
+
+    status_rows: list[dict[str, Any]] = []
+    for status in STATUS_ORDER:
+        sub = stats_df[stats_df["status"] == status]
+        n_tgt = len(sub)
+        n_routes = int(stats_df[route_col_map[status]].sum())
+        solved_iters = (
+            sub.loc[sub["first_solution_iteration"] > 0, "first_solution_iteration"]
+            if status == "solved"
+            else pd.Series(dtype=float)
+        )
+        status_rows.append(
+            {
+                "Status": STATUS_LABELS[status],
+                "Targets": n_tgt,
+                "Targets (%)": round(100.0 * n_tgt / total_targets, 2) if total_targets else 0.0,
+                "Stored Routes": n_routes,
+                "Stored Routes (%)": (
+                    round(100.0 * n_routes / total_stored_routes, 2)
+                    if total_stored_routes
+                    else 0.0
+                ),
+                "Mean Steps": round(float(sub["n_steps"].mean()), 2) if n_tgt else None,
+                "Median Steps": round(float(sub["n_steps"].median()), 2) if n_tgt else None,
+                "Mean State Score": round(float(sub["state_score"].mean()), 4) if n_tgt else None,
+                "Median State Score": round(float(sub["state_score"].median()), 4) if n_tgt else None,
+                "Median 1st Sol. Iter": (
+                    round(float(solved_iters.median()), 1) if not solved_iters.empty else None
+                ),
+            }
+        )
+
+    all_solved_iters = stats_df.loc[
+        stats_df["first_solution_iteration"] > 0, "first_solution_iteration"
+    ]
+    status_rows.append(
+        {
+            "Status": "Total / All",
+            "Targets": total_targets,
+            "Targets (%)": 100.0,
+            "Stored Routes": total_stored_routes,
+            "Stored Routes (%)": 100.0 if total_stored_routes else 0.0,
+            "Mean Steps": round(float(stats_df["n_steps"].mean()), 2),
+            "Median Steps": round(float(stats_df["n_steps"].median()), 2),
+            "Mean State Score": round(float(stats_df["state_score"].mean()), 4),
+            "Median State Score": round(float(stats_df["state_score"].median()), 4),
+            "Median 1st Sol. Iter": (
+                round(float(all_solved_iters.median()), 1)
+                if not all_solved_iters.empty
+                else None
+            ),
+        }
+    )
+    status_summary_df = pd.DataFrame(status_rows)
+
+    def _quantiles_row(label: str, series: pd.Series, decimals: int = 2) -> dict[str, Any]:
+        clean = pd.to_numeric(series, errors="coerce").dropna()
+        if clean.empty:
+            return {
+                "Metric": label,
+                "Count": 0,
+                "Mean": None,
+                "Std": None,
+                "Min": None,
+                "25%": None,
+                "Median": None,
+                "75%": None,
+                "90%": None,
+                "Max": None,
+            }
+        return {
+            "Metric": label,
+            "Count": int(len(clean)),
+            "Mean": round(float(clean.mean()), decimals),
+            "Std": round(float(clean.std(ddof=1)), decimals) if len(clean) > 1 else 0.0,
+            "Min": round(float(clean.min()), decimals),
+            "25%": round(float(clean.quantile(0.25)), decimals),
+            "Median": round(float(clean.median()), decimals),
+            "75%": round(float(clean.quantile(0.75)), decimals),
+            "90%": round(float(clean.quantile(0.90)), decimals),
+            "Max": round(float(clean.max()), decimals),
+        }
+
+    solved_df = stats_df[stats_df["status"] == "solved"]
+    numeric_rows = [
+        _quantiles_row("Steps (all targets)", stats_df["n_steps"], decimals=2),
+        _quantiles_row("Steps (solved targets)", solved_df["n_steps"], decimals=2),
+        _quantiles_row("State score (all targets)", stats_df["state_score"], decimals=4),
+        _quantiles_row(
+            "Needed iterations to 1st solution (solved)",
+            solved_df.loc[
+                solved_df["first_solution_iteration"] > 0, "first_solution_iteration"
+            ],
+            decimals=1,
+        ),
+        _quantiles_row(
+            "Best-route creation iteration (solved)",
+            solved_df["best_route_iteration"],
+            decimals=1,
+        ),
+        _quantiles_row(
+            "Total MCTS iterations run (all targets)",
+            stats_df["total_iterations"],
+            decimals=1,
+        ),
+    ]
+    numeric_summary_df = pd.DataFrame(numeric_rows)
+    return status_summary_df, numeric_summary_df
+
+
+def plot_global_statistics(
+    stats_df: pd.DataFrame,
+    figsize: tuple[float, float] = (14, 10),
+) -> Any:
+    """Create a 2x2 matplotlib dashboard of global AiZynthFinder route statistics.
+
+    Panels:
+    1. Unsolved vs Partially Solved vs Fully Solved target counts and percentages
+    2. Histogram of number of steps (stacked by resolution status)
+    3. Distribution of state scores (stacked by resolution status)
+    4. Distribution of needed iteration steps (``first_solution_iteration`` for solved targets)
+    """
+    import matplotlib.pyplot as plt
+    import numpy as np
+    from matplotlib.ticker import FuncFormatter
+
+    fig, axes = plt.subplots(2, 2, figsize=figsize)
+    if stats_df.empty:
+        for ax in axes.flat:
+            ax.text(0.5, 0.5, "No records available", ha="center", va="center")
+            ax.set_axis_off()
+        fig.tight_layout()
+        return fig
+
+    total_n = len(stats_df)
+    n_files = stats_df["source_file"].nunique() if "source_file" in stats_df.columns else 0
+    fig.suptitle(
+        f"Global AiZynthFinder Route Statistics ({total_n:,} targets across {n_files:,} batch files)",
+        fontsize=14,
+        fontweight="bold",
+        y=0.99,
+    )
+
+    # Panel 1: Unsolved vs Partially Solved vs Fully Solved
+    ax_status = axes[0, 0]
+    counts = [int((stats_df["status"] == s).sum()) for s in STATUS_ORDER]
+    labels = [STATUS_LABELS[s] for s in STATUS_ORDER]
+    colors = [STATUS_COLORS[s] for s in STATUS_ORDER]
+    bars = ax_status.bar(labels, counts, color=colors, edgecolor="white", width=0.58)
+    ax_status.set_title("Route Resolution Status")
+    ax_status.set_ylabel("Number of targets")
+    ax_status.grid(axis="y", linestyle="--", alpha=0.35)
+    ax_status.set_ylim(0, max(counts) * 1.18 if max(counts) > 0 else 1)
+    for bar, cnt in zip(bars, counts):
+        pct = 100.0 * cnt / total_n if total_n else 0.0
+        ax_status.text(
+            bar.get_x() + bar.get_width() / 2.0,
+            bar.get_height(),
+            f"{cnt:,}\n({pct:.1f}%)",
+            ha="center",
+            va="bottom",
+            fontsize=9,
+            fontweight="bold",
+        )
+
+    # Panel 2: Histogram of Number of Steps (discrete integer bins, stacked by status)
+    ax_steps = axes[0, 1]
+    max_step = int(stats_df["n_steps"].max()) if not stats_df["n_steps"].empty else 0
+    step_values = np.arange(0, max_step + 1)
+    bottom = np.zeros(len(step_values), dtype=float)
+    for status in STATUS_ORDER:
+        sub = stats_df[stats_df["status"] == status]
+        vc = sub["n_steps"].value_counts()
+        heights = np.array([vc.get(k, 0) for k in step_values], dtype=float)
+        if heights.sum() > 0:
+            ax_steps.bar(
+                step_values,
+                heights,
+                bottom=bottom,
+                color=STATUS_COLORS[status],
+                label=STATUS_LABELS[status],
+                edgecolor="white",
+                width=0.8,
+            )
+            bottom += heights
+    ax_steps.set_title("Histogram of Number of Steps")
+    ax_steps.set_xlabel("Number of reaction steps (representative route)")
+    ax_steps.set_ylabel("Number of targets")
+    ax_steps.set_xticks(step_values)
+    ax_steps.grid(axis="y", linestyle="--", alpha=0.35)
+    ax_steps.legend(frameon=False, fontsize=9)
+
+    # Panel 3: Distribution of State Scores (stacked by status)
+    ax_score = axes[1, 0]
+    score_series = []
+    score_colors = []
+    score_labels = []
+    for status in STATUS_ORDER:
+        vals = stats_df.loc[stats_df["status"] == status, "state_score"].dropna().to_numpy()
+        if len(vals) > 0:
+            score_series.append(vals)
+            score_colors.append(STATUS_COLORS[status])
+            score_labels.append(STATUS_LABELS[status])
+    if score_series:
+        bins = np.linspace(0.0, 1.0, 41)
+        ax_score.hist(
+            score_series,
+            bins=bins,
+            stacked=True,
+            color=score_colors,
+            label=score_labels,
+            edgecolor="white",
+            linewidth=0.4,
+        )
+        ax_score.legend(frameon=False, fontsize=9)
+    ax_score.set_title("Distribution of State Scores")
+    ax_score.set_xlabel("Top state score")
+    ax_score.set_ylabel("Number of targets")
+    ax_score.set_xlim(0.0, 1.02)
+    ax_score.grid(axis="y", linestyle="--", alpha=0.35)
+
+    # Panel 4: Distribution of Needed Iteration Steps (first_solution_iteration, solved targets)
+    ax_iter = axes[1, 1]
+    solved_iters = (
+        stats_df.loc[
+            (stats_df["status"] == "solved") & (stats_df["first_solution_iteration"] > 0),
+            "first_solution_iteration",
+        ]
+        .dropna()
+        .to_numpy(dtype=float)
+    )
+    ax_iter.set_title("Needed Iterations to First Solution (Solved Targets)")
+    ax_iter.set_xlabel("First solution iteration")
+    ax_iter.set_ylabel("Number of solved targets")
+    if len(solved_iters) == 0:
+        ax_iter.text(
+            0.5,
+            0.5,
+            "No solved targets available",
+            ha="center",
+            va="center",
+            transform=ax_iter.transAxes,
+            color="#555",
+        )
+    else:
+        min_it = max(1.0, float(solved_iters.min()))
+        max_it = float(solved_iters.max())
+        use_log = max_it / min_it >= 20.0
+        if use_log:
+            bins_it = np.geomspace(min_it, max_it * 1.05, 30)
+            ax_iter.hist(
+                solved_iters,
+                bins=bins_it,
+                color="#2563eb",
+                alpha=0.85,
+                edgecolor="white",
+                linewidth=0.5,
+            )
+            ax_iter.set_xscale("log")
+            ax_iter.xaxis.set_major_formatter(
+                FuncFormatter(lambda x, _pos: f"{int(x):,}" if x >= 1 else f"{x:g}")
+            )
+        else:
+            bins_it = np.arange(int(min_it), int(max_it) + 2) - 0.5
+            ax_iter.hist(
+                solved_iters,
+                bins=bins_it,
+                color="#2563eb",
+                alpha=0.85,
+                edgecolor="white",
+                linewidth=0.5,
+            )
+
+        med_it = float(np.median(solved_iters))
+        mean_it = float(np.mean(solved_iters))
+        ax_iter.axvline(
+            med_it,
+            color="#15803d",
+            linestyle="--",
+            linewidth=1.6,
+            label=f"Median = {med_it:.1f}",
+        )
+        ax_iter.axvline(
+            mean_it,
+            color="#d97706",
+            linestyle=":",
+            linewidth=1.8,
+            label=f"Mean = {mean_it:.1f}",
+        )
+        ax_iter.legend(frameon=False, fontsize=9)
+        ax_iter.grid(axis="y", linestyle="--", alpha=0.35)
+
+    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.96))
+    return fig
+
+
+def display_global_statistics(
+    source: str | Path | AiZynthOutputIndex | pd.DataFrame,
+    figsize: tuple[float, float] = (14, 10),
+) -> pd.DataFrame:
+    """Collect and display global AiZynthFinder summary tables and distribution plots."""
+    import matplotlib.pyplot as plt
+    from IPython.display import HTML, display
+
+    stats_df = (
+        source
+        if isinstance(source, pd.DataFrame)
+        else collect_global_statistics(source)
+    )
+    if stats_df.empty:
+        display(HTML("<p><em>No AiZynthFinder JSON records found to summarize.</em></p>"))
+        return stats_df
+
+    status_df, numeric_df = summarize_global_statistics(stats_df)
+
+    display(HTML("<h3>Global Route Resolution Statistics (Unsolved vs Partially Solved vs Fully Solved)</h3>"))
+    display(status_df)
+
+    display(HTML("<h3>Distribution Summary (Steps, State Scores &amp; Needed Iterations)</h3>"))
+    display(numeric_df)
+
+    fig = plot_global_statistics(stats_df, figsize=figsize)
+    display(fig)
+    plt.close(fig)
+    return stats_df

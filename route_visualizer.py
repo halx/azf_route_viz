@@ -23,6 +23,7 @@
 # 2. Load top `N` unique valid molecules (`SMILES_state != 0`), sorted by `Score` descending.
 # 3. Browse molecules in `mols2grid` and **tick a checkbox** — the synthesis route visualization refreshes **live** right below the grid, followed by precursor stock catalogs, reaction metadata, target summary, and stored routes.
 # 4. Optionally override with any manual SMILES, inspect the JSON schema, or export the active route diagram as PNG.
+# 5. Analyze global statistics across all AiZynthFinder batch JSON files (step histogram, unsolved vs partially solved vs fully solved breakdown, state score distribution, and needed iteration distribution).
 
 # +
 from azf_route_utils import (
@@ -30,6 +31,7 @@ from azf_route_utils import (
     DEFAULT_IN_STOCK_COLORS,
     AiZynthOutputIndex,
     classify_route_status,
+    display_global_statistics,
     display_input_selectors,
     display_live_route_explorer,
     inspect_json_schema,
@@ -131,7 +133,23 @@ else:
         )
 # -
 
-# ## 5. Optional: Inspect JSON Schema & Export Active Route Image
+# ## 5. Global Statistics Across All AiZynthFinder JSON Files
+#
+# Scans all batch JSON files in the selected AiZynthFinder output directory and summarizes:
+# - **Unsolved vs Partially Solved vs Fully Solved** counts and percentages (targets and stored routes)
+# - **Histogram of number of reaction steps** (stacked by resolution status)
+# - **Distribution of state scores** (stacked by resolution status)
+# - **Distribution of needed iteration steps** (`first_solution_iteration` for solved targets)
+
+# +
+if azf_index is None:
+    global_stats_df = None
+    print("Select an AiZynthFinder JSON output directory in Section 1 and run Section 2 first.")
+else:
+    global_stats_df = display_global_statistics(azf_index)
+# -
+
+# ## 6. Optional: Inspect JSON Schema & Export Active Route Image
 
 # +
 # Inspect the embedded pandas-table schema of the matched AiZynthFinder JSON file:

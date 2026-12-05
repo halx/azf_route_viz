@@ -14,6 +14,11 @@ Interactive Jupyter notebook (in [Jupytext](https://jupytext.readthedocs.io/) `p
   - Precursor starting materials joined with `stock_info` catalogs (e.g. `Enamine_BB`, `Wuxi`, `zinc`)
   - Per-step reaction template metadata (`classification`, `policy_name`, `policy_probability`, rank, `library_occurence`, template SMARTS)
   - Target-level search metrics (`Route Status`, `is_solved`, `top_score`, search/solution timing, MCTS node/route counts, policy counts, profiling) and a comparison table of all stored routes (`status`, `state_score`, `stock_availability`, step/precursor counts)
+- **Global Batch Statistics**: Scans all AiZynthFinder batch JSON files to report summary tables and a 2×2 visualization dashboard covering:
+  - Unsolved vs Partially Solved vs Fully Solved counts and percentages (targets and stored routes)
+  - Histogram of number of reaction steps (stacked by resolution status)
+  - Distribution of state scores (stacked by resolution status)
+  - Distribution of needed iteration steps to first solution (`first_solution_iteration`, solved targets)
 - **Clean Separation**: All reusable code lives in `azf_route_utils.py`, keeping `route_visualizer.py` concise and readable in Jupytext `py:light` format.
 
 ## Repository Layout
@@ -65,7 +70,8 @@ pip install --no-deps -e .
    - Optionally adjust `TOP_N` (default `50`)
 4. Run Sections 2–3 and tick any molecule checkbox in the `mols2grid` widget — the interactive route selector and retrosynthesis tree diagram refresh automatically right below the grid, followed by precursor availability, reaction metadata, target summary, and stored routes.
    - When a molecule is not fully solved but has partial retrosynthesis routes, the first partial route is surfaced automatically and annotated as **`PARTIALLY SOLVED`** with orange non-stock leaf nodes.
-5. In downstream cells, you can inspect or export the active selection programmatically:
+5. In **Section 5 (Global Statistics)**, inspect run-wide resolution statistics and the 2×2 distribution dashboard (steps, status breakdown, state scores, needed iterations) across all JSON files in the selected output directory, with the raw per-target DataFrame returned in `global_stats_df`.
+6. In downstream cells, you can inspect or export the active selection programmatically:
    ```python
    explorer.selected_smiles
    explorer.lookup_result
