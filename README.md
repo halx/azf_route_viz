@@ -22,23 +22,32 @@ azf_route_viz/
 ├── azf_route_utils.py           # Helper module (CSV loading, JSON lookup, metadata, rendering)
 ├── tests/
 │   └── test_azf_route_utils.py  # Unit and integration tests
-├── pyproject.toml               # Pytest configuration
+├── pyproject.toml               # Package metadata, dependencies, and pytest config
 ├── AGENTS.md                    # Project goals, JSON schema notes, and conventions
 └── README.md
 ```
 
-## Requirements
+## Installation
 
-Tested in a Python 3.11 conda environment (`cazp`) with:
+Clone the repository and install the package and its dependencies from `pyproject.toml` into your active Python/conda environment (Python >= 3.10):
 
-- `aizynthfinder` & `rxnutils`
-- `rdkit`
-- `pandas`
-- `mols2grid` (>= 2.0)
-- `ipywidgets` & `jupyter`
-- `jupytext`
-- `pillow`
-- `pytest` (for running tests)
+```bash
+git clone git@github.com:halx/azf_route_viz.git
+cd azf_route_viz
+pip install -e .
+```
+
+To include test dependencies (`pytest`):
+
+```bash
+pip install -e ".[dev]"
+```
+
+If you already have an existing AiZynthFinder conda environment (such as `cazp`), install in editable mode without upgrading existing packages if desired:
+
+```bash
+pip install --no-deps -e .
+```
 
 ## Usage
 
