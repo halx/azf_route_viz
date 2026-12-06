@@ -1,0 +1,623 @@
+"""Tests for the FastAPI web service, validation, shared core rendering, and UI."""
+
+from __future__ import annotations
+
+import gzip
+import json
+import re
+from pathlib import Path
+
+import pandas as pd
+import pytest
+from fastapi.testclient import TestClient
+
+from azf_route_viz.api import create_app
+
+SAMPLE_CSV = Path(
+    "/home/halx/projects/AstraTX/covalent/Z32386228/R1/run13/stage1_1.csv"
+)
+SAMPLE_AZF_DIR = Path(
+    "/home/halx/projects/AstraTX/covalent/Z32386228/R1/run13/reinvent-aizynthfinder-outputs"
+)
+
+
+def _sample_schema() -> dict:
+    return {
+        "fields": [
+            {"name": "index", "type": "integer"},
+            {"name": "target", "type": "string"},
+            {"name": "is_solved", "type": "boolean"},
+            {"name": "top_score", "type": "number"},
+            {"name": "trees", "type": "string"},
+        ],
+        "primaryKey": ["index"],
+        "pandas_version": "1.4.0",
+    }
+
+
+def _solved_tree() -> dict:
+    return {
+        "type": "mol",
+        "hide": False,
+        "smiles": "CC(=O)Nc1ccccc1",
+        "is_chemical": True,
+        "in_stock": False,
+        "scores": {
+            "state score": 0.994,
+            "number of reactions": 1,
+            "number of pre-cursors": 2,
+            "number of pre-cursors in stock": 2,
+            "reaction class membership": 1.0,
+            "stock availability": 0.85,
+        },
+        "metadata": {"created_at_iteration": 5, "is_solved": True},
+        "children": [
+            {
+                "type": "reaction",
+                "hide": False,
+                "smiles": "CC(=O)Nc1ccccc1>>CC(=O)Cl.Nc1ccccc1",
+                "is_reaction": True,
+                "metadata": {
+                    "classification": "2.1.1 Acylation",
+                    "policy_name": "uspto",
+                    "policy_probability": 0.42,
+                    "policy_probability_rank": 1,
+                    "library_occurence": 1200,
+                    "template_code": 123,
+                    "template": "[C:1](=[O:2])-[N:3]>>[C:1](=[O:2])-Cl.[N:3]",
+                },
+                "children": [
+                    {
+                        "type": "mol",
+                        "hide": False,
+                        "smiles": "CC(=O)Cl",
+                        "is_chemical": True,
+                        "in_stock": True,
+                    },
+                    {
+                        "type": "mol",
+                        "hide": False,
+                        "smiles": "Nc1ccccc1",
+                        "is_chemical": True,
+                        "in_stock": True,
+                    },
+                ],
+            }
+        ],
+    }
+
+
+def _partial_tree() -> dict:
+    return {
+        "type": "mol",
+        "hide": False,
+        "smiles": "CC(=O)Nc1ccc(Br)cc1",
+        "is_chemical": True,
+        "in_stock": False,
+        "scores": {
+            "state score": 0.5226,
+            "number of reactions": 1,
+            "number of pre-cursors": 2,
+            "number of pre-cursors in stock": 1,
+            "reaction class membership": 1.0,
+            "stock availability": 0.14,
+        },
+        "metadata": {"created_at_iteration": 12, "is_solved": False},
+        "children": [
+            {
+                "type": "reaction",
+                "hide": False,
+                "smiles": "CC(=O)Nc1ccc(Br)cc1>>CC(=O)Cl.Nc1ccc(Br)cc1",
+                "is_reaction": True,
+                "metadata": {
+                    "classification": "2.1.1 Acylation",
+                    "policy_name": "uspto",
+                    "policy_probability": 0.35,
+                    "policy_probability_rank": 1,
+                    "library_occurence": 800,
+                    "template_code": 123,
+                    "template": "[C:1](=[O:2])-[N:3]>>[C:1](=[O:2])-Cl.[N:3]",
+                },
+                "children": [
+                    {
+                        "type": "mol",
+                        "hide": False,
+                        "smiles": "CC(=O)Cl",
+                        "is_chemical": True,
+                        "in_stock": True,
+                    },
+                    {
+                        "type": "mol",
+                        "hide": False,
+                        "smiles": "Nc1ccc(Br)cc1",
+                        "is_chemical": True,
+                        "in_stock": False,
+                    },
+                ],
+            }
+        ],
+    }
+
+
+def _unsolved_tree() -> dict:
+    return {
+        "type": "mol",
+        "hide": False,
+        "smiles": "CCO",
+        "is_chemical": True,
+        "in_stock": False,
+        "scores": {
+            "state score": 0.0491,
+            "number of reactions": 0,
+            "number of pre-cursors": 1,
+            "number of pre-cursors in stock": 0,
+            "reaction class membership": 1.0,
+            "stock availability": 0.2,
+        },
+        "metadata": {"created_at_iteration": 0, "is_solved": False},
+    }
+
+
+def _write_azf_json(path: Path, records: list[dict], gzipped: bool = True) -> None:
+    payload = {"schema": _sample_schema(), "data": records}
+    if gzipped:
+        with gzip.open(path, "wt", encoding="utf-8") as fh:
+            json.dump(payload, fh)
+    else:
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh)
+
+
+def _create_sample_run(root: Path) -> tuple[Path, Path]:
+    run_dir = root / "run1"
+    azf_dir = run_dir / "reinvent-aizynthfinder-outputs"
+    azf_dir.mkdir(parents=True)
+
+    csv_path = run_dir / "stage1_1.csv"
+    pd.DataFrame(
+        [
+            {"SMILES": "INVALID_MOL", "Score": 0.99, "SMILES_state": 0, "step": 1},
+            {
+                "SMILES": "CC(=O)Nc1ccccc1",
+                "Score": 0.91,
+                "CAZP (raw)": 0.88,
+                "SMILES_state": 1,
+                "step": 1,
+            },
+            {
+                "SMILES": "CC(=O)Nc1ccc(Br)cc1",
+                "Score": 0.72,
+                "CAZP (raw)": 0.55,
+                "SMILES_state": 1,
+                "step": 2,
+            },
+            {
+                "SMILES": "CCO",
+                "Score": 0.45,
+                "CAZP (raw)": 0.12,
+                "SMILES_state": 1,
+                "step": 2,
+            },
+            {
+                "SMILES": "c1ccccc1O",
+                "Score": 0.30,
+                "CAZP (raw)": 0.05,
+                "SMILES_state": 1,
+                "step": 2,
+            },
+        ]
+    ).to_csv(csv_path, index=False)
+
+    rec_solved = {
+        "index": 0,
+        "target": "CC(=O)Nc1ccccc1",
+        "is_solved": True,
+        "top_score": 0.994,
+        "number_of_steps": 1,
+        "number_of_precursors": 2,
+        "number_of_precursors_in_stock": 2,
+        "number_of_routes": 2,
+        "number_of_solved_routes": 1,
+        "first_solution_iteration": 5,
+        "search_time": 1.2,
+        "first_solution_time": 0.4,
+        "precursors_availability": "Enamine_BB,zinc;zinc",
+        "stock_info": {"CC(=O)Cl": ["Enamine_BB", "zinc"], "Nc1ccccc1": ["zinc"]},
+        "profiling": {"iterations": 100},
+        "trees": [_solved_tree(), _unsolved_tree()],
+    }
+    rec_partial = {
+        "index": 0,
+        "target": "CC(=O)Nc1ccc(Br)cc1",
+        "is_solved": False,
+        "top_score": 0.0491,
+        "number_of_steps": 0,
+        "number_of_precursors": 1,
+        "number_of_precursors_in_stock": 0,
+        "number_of_routes": 2,
+        "number_of_solved_routes": 0,
+        "first_solution_iteration": 0,
+        "search_time": 0.9,
+        "first_solution_time": 0.0,
+        "stock_info": {"CC(=O)Cl": ["Enamine_BB"], "Nc1ccc(Br)cc1": []},
+        "profiling": {"iterations": 100},
+        "trees": [_unsolved_tree(), _partial_tree()],
+    }
+    rec_unsolved = {
+        "index": 1,
+        "target": "CCO",
+        "is_solved": False,
+        "top_score": 0.0491,
+        "number_of_steps": 0,
+        "number_of_precursors": 1,
+        "number_of_precursors_in_stock": 0,
+        "number_of_routes": 1,
+        "number_of_solved_routes": 0,
+        "first_solution_iteration": 0,
+        "search_time": 0.8,
+        "first_solution_time": 0.0,
+        "stock_info": {"CCO": []},
+        "profiling": {"iterations": 100},
+        "trees": [_unsolved_tree()],
+    }
+
+    _write_azf_json(azf_dir / "output-1.json.gz", [rec_solved], gzipped=True)
+    _write_azf_json(
+        azf_dir / "output-2.json", [rec_partial, rec_unsolved], gzipped=False
+    )
+    return csv_path, azf_dir
+
+
+def test_ui_html_and_folded_tables(tmp_path: Path) -> None:
+    app = create_app(allowed_root=tmp_path)
+    with TestClient(app) as client:
+        health = client.get("/api/health")
+        assert health.status_code == 200
+        assert health.json()["status"] == "ok"
+
+        resp = client.get("/")
+        assert resp.status_code == 200
+        html = resp.text
+        # All <details> table tabs must be folded by default (no `open` attribute)
+        details_tags = re.findall(r"<details\b[^>]*>", html)
+        assert len(details_tags) == 9  # 5 route tables + 4 global stats tables
+        for tag in details_tags:
+            assert "open" not in tag.lower()
+
+
+def test_filesystem_browser_sibling_detection_and_root_confinement(tmp_path: Path) -> None:
+    csv_path, azf_dir = _create_sample_run(tmp_path)
+    outside = tmp_path.parent
+
+    app = create_app(allowed_root=tmp_path)
+    with TestClient(app) as client:
+        ls_root = client.get("/api/fs/list", params={"mode": "csv"})
+        assert ls_root.status_code == 200
+        assert ls_root.json()["parent_path"] is None
+
+        ls_run = client.get(
+            "/api/fs/list", params={"path": str(csv_path.parent), "mode": "csv"}
+        )
+        assert ls_run.status_code == 200
+        names = {e["name"] for e in ls_run.json()["entries"]}
+        assert "stage1_1.csv" in names
+        assert "reinvent-aizynthfinder-outputs" in names
+
+        sugg = client.get(
+            "/api/fs/suggest-output-dir", params={"csv_path": str(csv_path)}
+        )
+        assert sugg.status_code == 200
+        assert Path(sugg.json()["suggested_dir"]) == azf_dir.resolve()
+        assert sugg.json()["json_count"] == 2
+
+        # Path traversal outside allowed_root must be rejected with 403
+        blocked = client.get("/api/fs/list", params={"path": str(outside), "mode": "dir"})
+        assert blocked.status_code == 403
+        assert blocked.json()["error_code"] == "path_outside_root"
+
+
+def test_session_molecules_route_and_eager_stats_workflow(tmp_path: Path) -> None:
+    csv_path, azf_dir = _create_sample_run(tmp_path)
+    app = create_app(allowed_root=tmp_path)
+
+    with TestClient(app) as client:
+        # 1. Create session
+        create_resp = client.post(
+            "/api/sessions",
+            json={
+                "csv_path": str(csv_path),
+                "azf_output_dir": str(azf_dir),
+                "top_n": 10,
+            },
+        )
+        assert create_resp.status_code == 200
+        sess = create_resp.json()
+        sid = sess["session_id"]
+        assert sess["molecule_count"] == 4  # INVALID_MOL filtered out
+        assert sess["batch_file_count"] == 2
+
+        # 2. Molecules grid pagination & inline RDKit SVGs
+        mol_resp = client.get(
+            f"/api/sessions/{sid}/molecules", params={"page": 1, "page_size": 2}
+        )
+        assert mol_resp.status_code == 200
+        mol_data = mol_resp.json()
+        assert mol_data["total_items"] == 4
+        assert mol_data["total_pages"] == 2
+        assert len(mol_data["items"]) == 2
+        assert mol_data["items"][0]["smiles"] == "CC(=O)Nc1ccccc1"
+        assert "<svg" in mol_data["items"][0]["svg"]
+
+        # Search filter preserves original row_idx
+        search_resp = client.get(
+            f"/api/sessions/{sid}/molecules", params={"search": "Br"}
+        )
+        assert search_resp.status_code == 200
+        assert search_resp.json()["total_items"] == 1
+        assert search_resp.json()["items"][0]["row_idx"] == 1
+
+        # 3. Solved route (row_idx=0)
+        route0 = client.get(f"/api/sessions/{sid}/route", params={"row_idx": 0})
+        assert route0.status_code == 200
+        r0 = route0.json()
+        assert r0["found"] is True
+        assert r0["route_idx"] == 0
+        assert r0["active_route"]["status"] == "solved"
+        assert r0["active_route"]["is_single_vendor"] is True
+        assert r0["active_route"]["stocks_all_building_blocks"] == ["zinc"]
+        assert set(r0["tables"].keys()) == {
+            "precursors",
+            "reactions",
+            "target_summary",
+            "stored_routes",
+            "json_schema",
+        }
+        assert len(r0["tables"]["precursors"]["rows"]) == 2
+        assert len(r0["tables"]["reactions"]["rows"]) == 1
+
+        # Route PNG image endpoint (including download header)
+        img_resp = client.get(
+            f"/api/sessions/{sid}/route/image",
+            params={"row_idx": 0, "route_idx": 0, "download": "true"},
+        )
+        assert img_resp.status_code == 200
+        assert img_resp.headers["content-type"] == "image/png"
+        assert img_resp.content[:8] == b"\x89PNG\r\n\x1a\n"
+        assert "attachment" in img_resp.headers["content-disposition"]
+
+        # 4. Partial route auto-selection (row_idx=1 has 0-step tree[0] and partial tree[1])
+        route1 = client.get(f"/api/sessions/{sid}/route", params={"row_idx": 1})
+        assert route1.status_code == 200
+        r1 = route1.json()
+        assert r1["route_idx"] == 1
+        assert r1["active_route"]["status"] == "partially solved"
+
+        # 5. Missing target in AiZynthFinder outputs (row_idx=3: phenol)
+        missing_route = client.get(f"/api/sessions/{sid}/route", params={"row_idx": 3})
+        assert missing_route.status_code == 200
+        assert missing_route.json()["found"] is False
+
+        # Manual SMILES override lookup
+        manual_route = client.get(
+            f"/api/sessions/{sid}/route", params={"smiles": "CCO"}
+        )
+        assert manual_route.status_code == 200
+        assert manual_route.json()["found"] is True
+        assert manual_route.json()["active_route"]["status"] == "unsolved (0 steps)"
+
+        # 6. Global & stock statistics (computed eagerly in background)
+        stats_resp = client.get(f"/api/sessions/{sid}/stats")
+        assert stats_resp.status_code == 200
+        stats = stats_resp.json()
+        assert stats["total_targets"] == 3
+        assert stats["solved_targets"] == 1
+        assert stats["partially_solved_targets"] == 1
+        assert stats["unsolved_targets"] == 1
+        assert "zinc" in stats["stock_highlight_html"]
+        assert set(stats["tables"].keys()) == {
+            "status_summary",
+            "numeric_summary",
+            "stock_usage",
+            "vendor_coverage",
+        }
+        assert len(stats["tables"]["stock_usage"]["rows"]) >= 1
+
+        # Both statistics PNG plot endpoints
+        g_plot = client.get(stats["plots"]["global_url"])
+        assert g_plot.status_code == 200
+        assert g_plot.headers["content-type"] == "image/png"
+        assert g_plot.content[:8] == b"\x89PNG\r\n\x1a\n"
+
+        s_plot = client.get(stats["plots"]["stock_url"])
+        assert s_plot.status_code == 200
+        assert s_plot.headers["content-type"] == "image/png"
+        assert s_plot.content[:8] == b"\x89PNG\r\n\x1a\n"
+
+        # 7. Delete session
+        del_resp = client.delete(f"/api/sessions/{sid}")
+        assert del_resp.status_code == 200
+        after_del = client.get(f"/api/sessions/{sid}/molecules")
+        assert after_del.status_code == 404
+
+
+def test_input_validation_and_error_handling(tmp_path: Path) -> None:
+    csv_path, azf_dir = _create_sample_run(tmp_path)
+    empty_azf_dir = tmp_path / "empty_azf"
+    empty_azf_dir.mkdir()
+
+    bad_cols_csv = tmp_path / "bad_cols.csv"
+    pd.DataFrame([{"foo": 1}]).to_csv(bad_cols_csv, index=False)
+
+    all_invalid_csv = tmp_path / "all_invalid.csv"
+    pd.DataFrame([{"SMILES": "BAD", "Score": 0.9, "SMILES_state": 0}]).to_csv(
+        all_invalid_csv, index=False
+    )
+
+    corrupt_dir = tmp_path / "corrupt_azf"
+    corrupt_dir.mkdir()
+    (corrupt_dir / "output-1.json").write_text("{not valid json", encoding="utf-8")
+
+    app = create_app(allowed_root=tmp_path)
+    with TestClient(app) as client:
+        # top_n bounds
+        assert (
+            client.post(
+                "/api/sessions",
+                json={"csv_path": str(csv_path), "azf_output_dir": str(azf_dir), "top_n": 0},
+            ).status_code
+            == 422
+        )
+        assert (
+            client.post(
+                "/api/sessions",
+                json={"csv_path": str(csv_path), "azf_output_dir": str(azf_dir), "top_n": 1001},
+            ).status_code
+            == 422
+        )
+
+        # Non-existent CSV -> 404
+        r_missing = client.post(
+            "/api/sessions",
+            json={
+                "csv_path": str(tmp_path / "does_not_exist.csv"),
+                "azf_output_dir": str(azf_dir),
+                "top_n": 10,
+            },
+        )
+        assert r_missing.status_code == 404
+        assert r_missing.json()["error_code"] == "path_not_found"
+
+        # Directory passed as csv_path -> 400
+        r_type = client.post(
+            "/api/sessions",
+            json={"csv_path": str(azf_dir), "azf_output_dir": str(azf_dir), "top_n": 10},
+        )
+        assert r_type.status_code == 400
+        assert r_type.json()["error_code"] == "invalid_path_type"
+
+        # Empty JSON directory -> 400
+        r_empty_dir = client.post(
+            "/api/sessions",
+            json={"csv_path": str(csv_path), "azf_output_dir": str(empty_azf_dir), "top_n": 10},
+        )
+        assert r_empty_dir.status_code == 400
+        assert r_empty_dir.json()["error_code"] == "no_json_files"
+
+        # Missing CSV columns -> 422
+        r_cols = client.post(
+            "/api/sessions",
+            json={"csv_path": str(bad_cols_csv), "azf_output_dir": str(azf_dir), "top_n": 10},
+        )
+        assert r_cols.status_code == 422
+        assert r_cols.json()["error_code"] == "missing_csv_columns"
+
+        # All invalid molecules -> 422
+        r_no_mols = client.post(
+            "/api/sessions",
+            json={"csv_path": str(all_invalid_csv), "azf_output_dir": str(azf_dir), "top_n": 10},
+        )
+        assert r_no_mols.status_code == 422
+        assert r_no_mols.json()["error_code"] == "no_valid_molecules"
+
+        # Valid session for route/SVG/stats error checks
+        sid = client.post(
+            "/api/sessions",
+            json={"csv_path": str(csv_path), "azf_output_dir": str(azf_dir), "top_n": 10},
+        ).json()["session_id"]
+
+        assert client.get(f"/api/sessions/{sid}/route").status_code == 422
+        assert (
+            client.get(f"/api/sessions/{sid}/route", params={"row_idx": 99}).status_code
+            == 400
+        )
+        assert (
+            client.get(
+                f"/api/sessions/{sid}/route", params={"row_idx": 0, "route_idx": 99}
+            ).status_code
+            == 400
+        )
+        assert (
+            client.get(
+                f"/api/sessions/{sid}/route/image", params={"row_idx": 3}
+            ).status_code
+            == 404
+        )
+        assert client.get(f"/api/sessions/{sid}/stats/plot/unknown").status_code == 404
+        assert (
+            client.get("/api/molecules/svg", params={"smiles": "not_a_smiles"}).status_code
+            == 422
+        )
+
+        # Corrupt JSON detected during lookup / stats -> 422
+        corrupt_sid = client.post(
+            "/api/sessions",
+            json={"csv_path": str(csv_path), "azf_output_dir": str(corrupt_dir), "top_n": 10},
+        ).json()["session_id"]
+        assert (
+            client.get(f"/api/sessions/{corrupt_sid}/stats").status_code == 422
+        )
+
+
+def test_stats_with_zero_solved_and_no_stock_data(tmp_path: Path) -> None:
+    run_dir = tmp_path / "unsolved_only"
+    azf_dir = run_dir / "reinvent-aizynthfinder-outputs"
+    azf_dir.mkdir(parents=True)
+    csv_path = run_dir / "stage1_1.csv"
+    pd.DataFrame([{"SMILES": "CCO", "Score": 0.4, "SMILES_state": 1, "step": 1}]).to_csv(
+        csv_path, index=False
+    )
+    rec = {
+        "index": 0,
+        "target": "CCO",
+        "is_solved": False,
+        "top_score": 0.0491,
+        "number_of_steps": 0,
+        "stock_info": {"CCO": []},
+        "trees": [_unsolved_tree()],
+    }
+    _write_azf_json(azf_dir / "output-1.json.gz", [rec], gzipped=True)
+
+    app = create_app(allowed_root=tmp_path)
+    with TestClient(app) as client:
+        sid = client.post(
+            "/api/sessions",
+            json={"csv_path": str(csv_path), "azf_output_dir": str(azf_dir), "top_n": 10},
+        ).json()["session_id"]
+        stats = client.get(f"/api/sessions/{sid}/stats").json()
+        assert stats["total_targets"] == 1
+        assert stats["solved_targets"] == 0
+        assert stats["plots"]["stock_url"] is None
+        assert client.get(stats["plots"]["global_url"]).status_code == 200
+        assert client.get(f"/api/sessions/{sid}/stats/plot/stock").status_code == 404
+
+
+@pytest.mark.skipif(
+    not (SAMPLE_CSV.is_file() and SAMPLE_AZF_DIR.is_dir()),
+    reason="Sample REINVENT dataset not available on this host",
+)
+def test_fastapi_real_dataset_smoke() -> None:
+    app = create_app()
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/sessions",
+            json={
+                "csv_path": str(SAMPLE_CSV),
+                "azf_output_dir": str(SAMPLE_AZF_DIR),
+                "top_n": 20,
+            },
+        )
+        assert resp.status_code == 200
+        sid = resp.json()["session_id"]
+
+        mols = client.get(f"/api/sessions/{sid}/molecules", params={"page": 1, "page_size": 12})
+        assert mols.status_code == 200
+        assert len(mols.json()["items"]) == 12
+
+        route = client.get(f"/api/sessions/{sid}/route", params={"row_idx": 0})
+        assert route.status_code == 200
+        assert route.json()["found"] is True
+
+        stats = client.get(f"/api/sessions/{sid}/stats")
+        assert stats.status_code == 200
+        assert stats.json()["total_targets"] > 20000
+        assert stats.json()["plots"]["stock_url"] is not None

@@ -1,0 +1,1690 @@
+"""Shared core domain logic for AiZynthFinder route visualization and statistics.
+
+This module is intentionally free of Jupyter/IPython/widget dependencies so it can be
+shared cleanly by both the Jupytext notebook layer and the FastAPI web service.
+"""
+
+from __future__ import annotations
+
+import gzip
+import html
+import io
+import json
+import math
+import re
+import threading
+from collections import Counter
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Optional
+
+import numpy as np
+import pandas as pd
+from PIL import Image
+from rdkit import Chem
+
+DEFAULT_IN_STOCK_COLORS: dict[bool, str] = {True: "green", False: "orange"}
+
+STATUS_ORDER: tuple[str, str, str] = ("solved", "partially solved", "unsolved")
+STATUS_LABELS: dict[str, str] = {
+    "solved": "Fully solved",
+    "partially solved": "Partially solved",
+    "unsolved": "Unsolved (0 steps)",
+}
+STATUS_COLORS: dict[str, str] = {
+    "solved": "#15803d",
+    "partially solved": "#d97706",
+    "unsolved": "#b91c1c",
+}
+
+
+# ---------------------------------------------------------------------------
+# Shared path & serialization utilities
+# ---------------------------------------------------------------------------
+
+
+def count_json_files(directory: str | Path) -> int:
+    """Count ``*.json`` and ``*.json.gz`` files directly inside ``directory``."""
+    dir_path = Path(directory)
+    if not dir_path.is_dir():
+        return 0
+    return sum(
+        1
+        for p in dir_path.iterdir()
+        if p.is_file() and (p.name.endswith(".json.gz") or p.name.endswith(".json"))
+    )
+
+
+def detect_sibling_azf_dir(csv_path: str | Path) -> Optional[Path]:
+    """Return a sibling ``reinvent-aizynthfinder-outputs`` directory if it exists."""
+    p = Path(csv_path).expanduser()
+    sibling = p.parent / "reinvent-aizynthfinder-outputs"
+    return sibling if sibling.is_dir() else None
+
+
+def pil_image_to_png_bytes(img: Image.Image) -> bytes:
+    """Encode a PIL Image as PNG bytes."""
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def figure_to_png_bytes(fig: Any, dpi: int = 120) -> bytes:
+    """Render a matplotlib ``Figure`` to PNG bytes without touching pyplot state."""
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=dpi)
+    return buf.getvalue()
+
+
+def render_molecule_svg(
+    smiles: str,
+    width: int = 220,
+    height: int = 150,
+) -> str:
+    """Render a 2D RDKit SVG depiction of ``smiles`` suitable for inline HTML embedding."""
+    from rdkit.Chem import rdDepictor
+    from rdkit.Chem.Draw import rdMolDraw2D
+
+    if not isinstance(smiles, str) or not smiles.strip():
+        raise ValueError("SMILES string must not be empty.")
+    mol = Chem.MolFromSmiles(smiles.strip())
+    if mol is None:
+        raise ValueError(f"Invalid SMILES string: {smiles!r}")
+    rdDepictor.Compute2DCoords(mol)
+    drawer = rdMolDraw2D.MolDraw2DSVG(int(width), int(height))
+    drawer.drawOptions().clearBackground = False
+    drawer.DrawMolecule(mol)
+    drawer.FinishDrawing()
+    svg = drawer.GetDrawingText()
+    # Strip leading XML declaration so the SVG embeds cleanly inside HTML5 documents.
+    return re.sub(r"^\s*<\?xml[^>]*\?>\s*", "", svg, count=1)
+
+
+def _to_json_scalar(value: Any) -> Any:
+    """Convert numpy/pandas/tuple scalars into strict JSON-serializable values."""
+    if value is None:
+        return None
+    if isinstance(value, tuple):
+        return ", ".join(str(v) for v in value)
+    if isinstance(value, list):
+        return [_to_json_scalar(v) for v in value]
+    if isinstance(value, dict):
+        return {str(k): _to_json_scalar(v) for k, v in value.items()}
+    if isinstance(value, np.generic):
+        value = value.item()
+    if isinstance(value, float):
+        if math.isnan(value) or math.isinf(value):
+            return None
+        return value
+    if pd.isna(value):
+        return None
+    return value
+
+
+def dataframe_to_table_payload(df: pd.DataFrame) -> dict[str, Any]:
+    """Serialize a pandas DataFrame into ``{"columns": [...], "rows": [...]}``."""
+    if df is None or df.empty:
+        cols = [str(c) for c in df.columns] if df is not None else []
+        return {"columns": cols, "rows": []}
+    columns = [str(c) for c in df.columns]
+    rows: list[dict[str, Any]] = []
+    for record in df.to_dict(orient="records"):
+        rows.append({str(k): _to_json_scalar(v) for k, v in record.items()})
+    return {"columns": columns, "rows": rows}
+
+
+# ---------------------------------------------------------------------------
+# REINVENT CSV loading & filtering
+# ---------------------------------------------------------------------------
+
+
+def canonicalize_smiles(smiles: str) -> Optional[str]:
+    """Return RDKit canonical SMILES, or None if the input cannot be parsed."""
+    if not isinstance(smiles, str) or not smiles.strip():
+        return None
+    mol = Chem.MolFromSmiles(smiles.strip())
+    if mol is None:
+        return None
+    return Chem.MolToSmiles(mol, canonical=True)
+
+
+def load_top_molecules(
+    csv_path: str | Path,
+    top_n: int = 50,
+    score_col: str = "Score",
+    smiles_col: str = "SMILES",
+    state_col: str = "SMILES_state",
+) -> pd.DataFrame:
+    """Load a REINVENT CSV, exclude invalid molecules, deduplicate, and take top N.
+
+    Filtering pipeline:
+    1. Drop rows with invalid SMILES (``SMILES_state == 0`` when ``state_col`` exists)
+       or missing/blank ``SMILES`` / ``Score`` values.
+    2. Sort by ``score_col`` descending (tie-broken by ``step`` ascending if present).
+    3. Deduplicate by ``smiles_col`` using standard Pandas ``drop_duplicates``
+       (keeping the highest-scoring occurrence).
+    4. Select the top ``top_n`` rows and prepend a 1-based ``Rank`` column.
+    """
+    if top_n <= 0:
+        raise ValueError(f"top_n must be positive, got {top_n}")
+
+    path = Path(csv_path)
+    df = pd.read_csv(path)
+
+    missing = [c for c in (score_col, smiles_col) if c not in df.columns]
+    if missing:
+        raise KeyError(f"Required column(s) missing from {path}: {missing}")
+
+    filtered = df.copy()
+    if state_col in filtered.columns:
+        filtered = filtered[filtered[state_col] != 0]
+
+    filtered = filtered.dropna(subset=[smiles_col, score_col])
+    filtered = filtered[filtered[smiles_col].astype(str).str.strip() != ""]
+
+    sort_cols = [score_col]
+    ascending = [False]
+    if "step" in filtered.columns:
+        sort_cols.append("step")
+        ascending.append(True)
+
+    filtered = filtered.sort_values(
+        by=sort_cols, ascending=ascending, kind="mergesort"
+    )
+    deduped = filtered.drop_duplicates(subset=[smiles_col], keep="first")
+    top_df = deduped.head(top_n).reset_index(drop=True)
+    top_df.insert(0, "Rank", range(1, len(top_df) + 1))
+    return top_df
+
+
+def select_mols2grid_columns(
+    df: pd.DataFrame,
+    smiles_col: str = "SMILES",
+    score_col: str = "Score",
+    max_tooltip_cols: int = 10,
+) -> tuple[list[str], list[str]]:
+    """Choose sensible ``subset`` and ``tooltip`` columns for molecule grid views."""
+    subset: list[str] = ["img"]
+    for col in ("Rank", score_col, "CAZP (raw)", "CAZP", "step"):
+        if col in df.columns and col not in subset:
+            if col == "CAZP" and "CAZP (raw)" in subset:
+                continue
+            subset.append(col)
+
+    tooltip: list[str] = [smiles_col]
+    preferred_extras = [
+        c
+        for c in df.columns
+        if c.endswith("(raw)")
+        or c in ("route_signature (CAZP)", "starting_materials (CAZP)", "Input_Scaffold", "R-groups")
+    ]
+    for col in preferred_extras:
+        if col not in tooltip and len(tooltip) < max_tooltip_cols:
+            tooltip.append(col)
+
+    return subset, tooltip
+
+
+# ---------------------------------------------------------------------------
+# AiZynthFinder batch JSON inspection, indexing & lookup
+# ---------------------------------------------------------------------------
+
+
+def _open_json_file(path: Path) -> dict[str, Any]:
+    """Load a plain ``.json`` or gzipped ``.json.gz`` AiZynthFinder output file."""
+    if path.suffix == ".gz" or path.name.endswith(".json.gz"):
+        with gzip.open(path, "rt", encoding="utf-8") as fh:
+            return json.load(fh)
+    with open(path, "r", encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def _natural_sort_key(path: Path) -> list[Any]:
+    return [
+        int(tok) if tok.isdigit() else tok.lower()
+        for tok in re.split(r"(\d+)", path.name)
+    ]
+
+
+def inspect_json_schema(file_path: str | Path) -> pd.DataFrame:
+    """Return a DataFrame describing the embedded pandas-table JSON schema."""
+    payload = _open_json_file(Path(file_path))
+    schema = payload.get("schema", {})
+    fields = schema.get("fields", [])
+    return pd.DataFrame(fields)
+
+
+@dataclass
+class RouteLookupResult:
+    """Container for a matched AiZynthFinder target record and its source metadata."""
+
+    smiles: str
+    matched_target: str
+    match_type: str  # "exact" or "canonical"
+    source_file: Path
+    record: dict[str, Any]
+    schema: dict[str, Any]
+
+    @property
+    def trees(self) -> list[dict[str, Any]]:
+        return self.record.get("trees", []) or []
+
+    @property
+    def is_solved(self) -> bool:
+        return bool(self.record.get("is_solved", False))
+
+
+class AiZynthOutputIndex:
+    """Fast-path + lazily cached lookup across multiple AiZynthFinder JSON files.
+
+    REINVENT writes one AiZynthFinder output file per optimization batch (commonly
+    ``output-<step>.json.gz``). When ``step_hint`` is provided, ``find()`` probes
+    the expected batch file first (<10 ms). If not found there (or if no hint is
+    given), it builds and caches an in-memory ``{target_smiles: filepath}`` index
+    across all ``*.json.gz`` and ``*.json`` files in ``output_dir``, with optional
+    RDKit canonical-SMILES fallback.
+    """
+
+    def __init__(self, output_dir: str | Path) -> None:
+        self.output_dir = Path(output_dir)
+        if not self.output_dir.is_dir():
+            raise FileNotFoundError(
+                f"AiZynthFinder output directory not found: {self.output_dir}"
+            )
+        self._files: list[Path] = sorted(
+            [
+                p
+                for p in self.output_dir.iterdir()
+                if p.is_file()
+                and (p.name.endswith(".json.gz") or p.name.endswith(".json"))
+            ],
+            key=_natural_sort_key,
+        )
+        self._lock = threading.Lock()
+        self._target_to_file: Optional[dict[str, Path]] = None
+        self._canonical_to_target: Optional[dict[str, tuple[str, Path]]] = None
+
+    @property
+    def files(self) -> list[Path]:
+        return list(self._files)
+
+    def _search_single_file(
+        self,
+        path: Path,
+        query_smiles: str,
+        canonical_query: Optional[str] = None,
+    ) -> Optional[RouteLookupResult]:
+        payload = _open_json_file(path)
+        records = payload.get("data", [])
+        schema = payload.get("schema", {})
+
+        for rec in records:
+            if rec.get("target") == query_smiles:
+                return RouteLookupResult(
+                    smiles=query_smiles,
+                    matched_target=rec["target"],
+                    match_type="exact",
+                    source_file=path,
+                    record=rec,
+                    schema=schema,
+                )
+
+        if canonical_query is not None:
+            for rec in records:
+                tgt = rec.get("target", "")
+                if canonicalize_smiles(tgt) == canonical_query:
+                    return RouteLookupResult(
+                        smiles=query_smiles,
+                        matched_target=tgt,
+                        match_type="canonical",
+                        source_file=path,
+                        record=rec,
+                        schema=schema,
+                    )
+        return None
+
+    def build_index(self) -> int:
+        """Scan all JSON files once and cache ``{target_smiles: filepath}``."""
+        with self._lock:
+            return self._build_index_unlocked()
+
+    def _build_index_unlocked(self) -> int:
+        mapping: dict[str, Path] = {}
+        for path in self._files:
+            payload = _open_json_file(path)
+            for rec in payload.get("data", []):
+                tgt = rec.get("target")
+                if tgt and tgt not in mapping:
+                    mapping[tgt] = path
+        self._target_to_file = mapping
+        self._canonical_to_target = None
+        return len(mapping)
+
+    def _ensure_canonical_index(self) -> dict[str, tuple[str, Path]]:
+        with self._lock:
+            if self._target_to_file is None:
+                self._build_index_unlocked()
+            assert self._target_to_file is not None
+            if self._canonical_to_target is None:
+                canon_map: dict[str, tuple[str, Path]] = {}
+                for tgt, path in self._target_to_file.items():
+                    cs = canonicalize_smiles(tgt)
+                    if cs and cs not in canon_map:
+                        canon_map[cs] = (tgt, path)
+                self._canonical_to_target = canon_map
+            return self._canonical_to_target
+
+    def find(
+        self,
+        smiles: str,
+        step_hint: Optional[int] = None,
+        allow_canonical_fallback: bool = True,
+    ) -> Optional[RouteLookupResult]:
+        """Look up ``smiles`` across batch JSON outputs."""
+        query = smiles.strip()
+        if not query:
+            return None
+
+        canonical_query = (
+            canonicalize_smiles(query) if allow_canonical_fallback else None
+        )
+
+        # 1. Fast path via REINVENT step -> output-{step}.json.gz / .json
+        if step_hint is not None:
+            step_int = int(step_hint)
+            for candidate_name in (
+                f"output-{step_int}.json.gz",
+                f"output-{step_int}.json",
+            ):
+                candidate = self.output_dir / candidate_name
+                if candidate.is_file():
+                    hit = self._search_single_file(
+                        candidate, query, canonical_query=canonical_query
+                    )
+                    if hit is not None:
+                        return hit
+
+        # 2. Cached exact index across all batch files
+        with self._lock:
+            if self._target_to_file is None:
+                self._build_index_unlocked()
+            assert self._target_to_file is not None
+            target_path = self._target_to_file.get(query)
+
+        if target_path is not None:
+            return self._search_single_file(target_path, query)
+
+        # 3. Canonical SMILES fallback (built from cached target keys, no extra disk scan)
+        if allow_canonical_fallback and canonical_query is not None:
+            canon_map = self._ensure_canonical_index()
+            if canonical_query in canon_map:
+                matched_tgt, path = canon_map[canonical_query]
+                hit = self._search_single_file(path, matched_tgt)
+                if hit is not None:
+                    return RouteLookupResult(
+                        smiles=query,
+                        matched_target=matched_tgt,
+                        match_type="canonical",
+                        source_file=path,
+                        record=hit.record,
+                        schema=hit.schema,
+                    )
+
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Metadata extraction
+# ---------------------------------------------------------------------------
+
+
+def _format_dict_inline(mapping: Any) -> str:
+    if not isinstance(mapping, dict) or not mapping:
+        return "-"
+    return ", ".join(f"{k}: {v}" for k, v in mapping.items())
+
+
+def _count_tree_reactions(tree_dict: dict[str, Any]) -> int:
+    """Return the number of reaction nodes in ``tree_dict``."""
+    scores = tree_dict.get("scores", {}) or {}
+    if isinstance(scores.get("number of reactions"), (int, float)):
+        return int(scores["number of reactions"])
+    count = 0
+
+    def _walk(node: dict[str, Any]) -> None:
+        nonlocal count
+        if node.get("type") == "reaction":
+            count += 1
+        for ch in node.get("children") or []:
+            _walk(ch)
+
+    _walk(tree_dict)
+    return count
+
+
+def classify_route_status(tree_dict: dict[str, Any]) -> str:
+    """Classify a stored reaction tree as ``'solved'``, ``'partially solved'``, or ``'unsolved (0 steps)'``."""
+    meta = tree_dict.get("metadata", {}) or {}
+    if bool(meta.get("is_solved", False)):
+        return "solved"
+    if _count_tree_reactions(tree_dict) > 0:
+        return "partially solved"
+    return "unsolved (0 steps)"
+
+
+def select_default_route_idx(trees: list[dict[str, Any]]) -> int:
+    """Choose the best default route index to display.
+
+    For unsolved targets where ``StateScorer`` ranks the unexpanded 0-step root
+    molecule above 1+-step partial routes (e.g. ``0.0491 > 0.0476``), prefer the
+    first ``'partially solved'`` route so partial routes are immediately shown.
+    """
+    if not trees:
+        return 0
+    if classify_route_status(trees[0]) != "unsolved (0 steps)":
+        return 0
+    for idx, tree in enumerate(trees):
+        if classify_route_status(tree) == "partially solved":
+            return idx
+    return 0
+
+
+def summarize_target_record(
+    result: RouteLookupResult,
+    csv_row: Optional[pd.Series] = None,
+) -> pd.DataFrame:
+    """Create a structured summary table of target-level AiZynthFinder & CSV metadata."""
+    rec = result.record
+    rows: list[tuple[str, Any]] = [
+        ("Target SMILES", result.matched_target),
+        ("Match Type", result.match_type),
+        ("Source File", result.source_file.name),
+    ]
+
+    if csv_row is not None:
+        if "Rank" in csv_row.index:
+            rows.append(("REINVENT Rank", int(csv_row["Rank"])))
+        if "Score" in csv_row.index:
+            rows.append(("REINVENT Score", round(float(csv_row["Score"]), 5)))
+        if "CAZP (raw)" in csv_row.index and pd.notna(csv_row["CAZP (raw)"]):
+            rows.append(("REINVENT CAZP (raw)", round(float(csv_row["CAZP (raw)"]), 5)))
+        elif "CAZP" in csv_row.index and pd.notna(csv_row["CAZP"]):
+            rows.append(("REINVENT CAZP", round(float(csv_row["CAZP"]), 5)))
+        if "step" in csv_row.index and pd.notna(csv_row["step"]):
+            rows.append(("REINVENT Step", int(csv_row["step"])))
+
+    is_solved = bool(rec.get("is_solved", False))
+    n_partial = sum(
+        1 for tr in result.trees if classify_route_status(tr) == "partially solved"
+    )
+    if is_solved:
+        route_status = "solved"
+    elif n_partial > 0:
+        route_status = f"partially solved ({n_partial} partial route(s) stored)"
+    else:
+        route_status = "unsolved (no expansion steps)"
+
+    n_prec = rec.get("number_of_precursors", 0)
+    n_prec_stock = rec.get("number_of_precursors_in_stock", 0)
+    rows.extend(
+        [
+            ("Route Status", route_status),
+            ("Solved", is_solved),
+            ("Top State Score", round(float(rec.get("top_score", 0.0)), 5)),
+            ("Top Route Steps", rec.get("number_of_steps", 0)),
+            ("Precursors in Stock", f"{n_prec_stock} / {n_prec}"),
+            ("Precursors Availability", rec.get("precursors_availability", "") or "-"),
+            (
+                "Routes (Solved / Total / Stored)",
+                f"{rec.get('number_of_solved_routes', 0)} / "
+                f"{rec.get('number_of_routes', 0)} / {len(result.trees)}",
+            ),
+            ("Search Time (s)", round(float(rec.get("search_time", 0.0)), 3)),
+            (
+                "First Solution Time (s)",
+                round(float(rec.get("first_solution_time", 0.0)), 3),
+            ),
+            (
+                "First Solution Iteration",
+                rec.get("first_solution_iteration", 0),
+            ),
+            ("Expanded Tree Nodes", rec.get("number_of_nodes", 0)),
+            (
+                "Max Transforms / Max Children",
+                f"{rec.get('max_transforms', 0)} / {rec.get('max_children', 0)}",
+            ),
+            ("Policy Used Counts", _format_dict_inline(rec.get("policy_used_counts"))),
+            ("Profiling", _format_dict_inline(rec.get("profiling"))),
+        ]
+    )
+    return pd.DataFrame(rows, columns=["Field", "Value"])
+
+
+def summarize_routes(record: dict[str, Any]) -> pd.DataFrame:
+    """Summarize all stored reaction trees in ``record['trees']``."""
+    trees = record.get("trees", []) or []
+    summary_rows: list[dict[str, Any]] = []
+
+    for idx, tree in enumerate(trees):
+        scores = tree.get("scores", {}) or {}
+        meta = tree.get("metadata", {}) or {}
+        row: dict[str, Any] = {
+            "route_idx": idx,
+            "status": classify_route_status(tree),
+            "is_solved": bool(meta.get("is_solved", False)),
+            "state_score": scores.get("state score"),
+            "stock_availability": scores.get("stock availability"),
+            "n_reactions": scores.get("number of reactions"),
+            "precursors_in_stock": scores.get("number of pre-cursors in stock"),
+            "precursors_total": scores.get("number of pre-cursors"),
+            "reaction_class_membership": scores.get("reaction class membership"),
+            "created_at_iteration": meta.get("created_at_iteration"),
+        }
+        known = {
+            "state score",
+            "stock availability",
+            "number of reactions",
+            "number of pre-cursors in stock",
+            "number of pre-cursors",
+            "reaction class membership",
+        }
+        for k, v in scores.items():
+            if k not in known:
+                row[k] = v
+        summary_rows.append(row)
+
+    return pd.DataFrame(summary_rows)
+
+
+def extract_precursors_table(
+    tree_dict: dict[str, Any],
+    stock_info: Optional[dict[str, list[str]]] = None,
+) -> pd.DataFrame:
+    """Extract leaf (starting material) molecules from a tree with stock catalogs."""
+    stock_map = stock_info if isinstance(stock_info, dict) else {}
+    leaf_counts: dict[str, dict[str, Any]] = {}
+
+    def _walk(node: dict[str, Any]) -> None:
+        children = node.get("children") or []
+        if node.get("type") == "mol" and not children:
+            smi = node.get("smiles", "")
+            in_stock = bool(node.get("in_stock", False))
+            if smi not in leaf_counts:
+                catalogs = stock_map.get(smi, [])
+                leaf_counts[smi] = {
+                    "smiles": smi,
+                    "in_stock": in_stock,
+                    "count": 1,
+                    "stock_catalogs": ", ".join(catalogs) if catalogs else "Not in stock",
+                }
+            else:
+                leaf_counts[smi]["count"] += 1
+        else:
+            for ch in children:
+                _walk(ch)
+
+    _walk(tree_dict)
+    df = pd.DataFrame(list(leaf_counts.values()))
+    if not df.empty:
+        df = df.sort_values(
+            by=["in_stock", "smiles"], ascending=[False, True]
+        ).reset_index(drop=True)
+    return df
+
+
+def extract_route_stock_usage(
+    tree_dict: dict[str, Any],
+    stock_info: Optional[dict[str, list[str]]] = None,
+) -> dict[str, tuple[str, ...]]:
+    """Extract per-route stock catalog usage from leaf building blocks.
+
+    Returns a dictionary with three sorted tuples of stock names:
+    - ``"contributing"``: stocks supplying >= 1 leaf building block of the route.
+    - ``"all_building_blocks"``: stocks supplying **all** leaf building blocks of the
+      route (non-empty only when every leaf is in stock and at least one single
+      vendor/catalog covers all of them).
+    - ``"all_in_stock_building_blocks"``: stocks supplying all *in-stock* leaf building
+      blocks of the route (identical to ``"all_building_blocks"`` for fully solved
+      routes; for partially solved routes with >= 1 in-stock precursor, identifies
+      vendors covering all available precursors).
+    """
+    stock_map = stock_info if isinstance(stock_info, dict) else {}
+    leaf_stock_sets: list[set[str]] = []
+
+    def _walk(node: dict[str, Any]) -> None:
+        children = node.get("children") or []
+        if node.get("type") == "mol" and not children:
+            smi = node.get("smiles", "")
+            in_stock = bool(node.get("in_stock", False))
+            if in_stock:
+                raw_cats = stock_map.get(smi) or []
+                cats = {str(c) for c in raw_cats if c}
+            else:
+                cats = set()
+            leaf_stock_sets.append(cats)
+        else:
+            for ch in children:
+                _walk(ch)
+
+    _walk(tree_dict)
+    if not leaf_stock_sets:
+        return {
+            "contributing": (),
+            "all_building_blocks": (),
+            "all_in_stock_building_blocks": (),
+        }
+
+    contributing = tuple(sorted(set().union(*leaf_stock_sets)))
+    all_building_blocks = tuple(sorted(set.intersection(*leaf_stock_sets)))
+    in_stock_sets = [cats for cats in leaf_stock_sets if cats]
+    all_in_stock_building_blocks = (
+        tuple(sorted(set.intersection(*in_stock_sets))) if in_stock_sets else ()
+    )
+    return {
+        "contributing": contributing,
+        "all_building_blocks": all_building_blocks,
+        "all_in_stock_building_blocks": all_in_stock_building_blocks,
+    }
+
+
+def extract_reactions_table(tree_dict: dict[str, Any]) -> pd.DataFrame:
+    """Extract reaction steps and their metadata from a reaction tree dictionary."""
+    rxn_rows: list[dict[str, Any]] = []
+
+    def _walk(node: dict[str, Any], depth: int, parent_mol_smiles: Optional[str]) -> None:
+        ntype = node.get("type")
+        children = node.get("children") or []
+        if ntype == "reaction":
+            meta = node.get("metadata", {}) or {}
+            reactants = [
+                ch.get("smiles", "") for ch in children if ch.get("type") == "mol"
+            ]
+            rxn_rows.append(
+                {
+                    "step": len(rxn_rows) + 1,
+                    "depth": depth,
+                    "product_smiles": parent_mol_smiles or "",
+                    "reactants_smiles": " . ".join(reactants),
+                    "classification": meta.get("classification", ""),
+                    "policy_name": meta.get("policy_name", ""),
+                    "policy_probability": meta.get("policy_probability"),
+                    "policy_probability_rank": meta.get("policy_probability_rank"),
+                    "library_occurence": meta.get("library_occurence"),
+                    "template_code": meta.get("template_code"),
+                    "template": meta.get("template", ""),
+                    "reaction_smiles": node.get("smiles", ""),
+                    "mapped_reaction_smiles": meta.get("mapped_reaction_smiles", ""),
+                }
+            )
+            for ch in children:
+                _walk(ch, depth + 1, parent_mol_smiles=None)
+        elif ntype == "mol":
+            mol_smi = node.get("smiles", "")
+            for ch in children:
+                _walk(ch, depth, parent_mol_smiles=mol_smi)
+
+    _walk(tree_dict, depth=1, parent_mol_smiles=None)
+    return pd.DataFrame(rxn_rows)
+
+
+def render_route_image(
+    tree_dict: dict[str, Any],
+    in_stock_colors: Optional[dict[bool, str]] = None,
+    show_all: bool = True,
+) -> Image.Image:
+    """Render an AiZynthFinder route dictionary to a PIL Image via ``ReactionTree``."""
+    # Lazy import avoids upfront load cost until rendering is requested, and
+    # importing aizynthfinder.reactiontree directly avoids pytorch_lightning.
+    from aizynthfinder.reactiontree import ReactionTree
+
+    colors = (
+        dict(DEFAULT_IN_STOCK_COLORS)
+        if in_stock_colors is None
+        else dict(in_stock_colors)
+    )
+    rtree = ReactionTree.from_dict(tree_dict)
+    return rtree.to_image(in_stock_colors=colors, show_all=show_all)
+
+
+# ---------------------------------------------------------------------------
+# Global statistics across all AiZynthFinder batch JSON outputs
+# ---------------------------------------------------------------------------
+
+
+def collect_global_statistics(
+    source: str | Path | AiZynthOutputIndex,
+) -> pd.DataFrame:
+    """Scan all AiZynthFinder JSON files and collect per-target global statistics.
+
+    Each target record is classified as:
+    - ``'solved'``: ``record['is_solved']`` is True
+    - ``'partially solved'``: not solved, with >=1 stored tree having >=1 reaction step
+    - ``'unsolved'``: not solved and no reaction steps in any stored tree
+
+    The representative route for ``n_steps`` and ``stock_availability`` is chosen via
+    :func:`select_default_route_idx` so partial routes are counted accurately even when
+    ``StateScorer`` places a 0-step root node at ``trees[0]``.
+    """
+    index = (
+        source
+        if isinstance(source, AiZynthOutputIndex)
+        else AiZynthOutputIndex(source)
+    )
+
+    rows: list[dict[str, Any]] = []
+    for path in index.files:
+        payload = _open_json_file(path)
+        for rec in payload.get("data", []):
+            trees = rec.get("trees") or []
+            is_solved = bool(rec.get("is_solved", False))
+
+            n_stored_solved = 0
+            n_stored_partial = 0
+            n_stored_unsolved = 0
+            for tr in trees:
+                tr_status = classify_route_status(tr)
+                if tr_status == "solved":
+                    n_stored_solved += 1
+                elif tr_status == "partially solved":
+                    n_stored_partial += 1
+                else:
+                    n_stored_unsolved += 1
+
+            rep_steps = 0
+            rep_stock_avail: Optional[float] = None
+            rep_created_iter = 0
+            rep_prec_in_stock = int(rec.get("number_of_precursors_in_stock", 0) or 0)
+            rep_prec_total = int(rec.get("number_of_precursors", 0) or 0)
+            rep_stocks_contributing: tuple[str, ...] = ()
+            rep_stocks_all_bb: tuple[str, ...] = ()
+            rep_stocks_all_in_stock_bb: tuple[str, ...] = ()
+
+            if trees:
+                rep_tree = trees[select_default_route_idx(trees)]
+                rep_scores = rep_tree.get("scores") or {}
+                rep_meta = rep_tree.get("metadata") or {}
+                rep_steps = _count_tree_reactions(rep_tree)
+                if isinstance(rep_scores.get("stock availability"), (int, float)):
+                    rep_stock_avail = float(rep_scores["stock availability"])
+                if isinstance(rep_meta.get("created_at_iteration"), (int, float)):
+                    rep_created_iter = int(rep_meta["created_at_iteration"])
+                if isinstance(rep_scores.get("number of pre-cursors in stock"), (int, float)):
+                    rep_prec_in_stock = int(rep_scores["number of pre-cursors in stock"])
+                if isinstance(rep_scores.get("number of pre-cursors"), (int, float)):
+                    rep_prec_total = int(rep_scores["number of pre-cursors"])
+                stock_usage = extract_route_stock_usage(
+                    rep_tree, stock_info=rec.get("stock_info")
+                )
+                rep_stocks_contributing = stock_usage["contributing"]
+                rep_stocks_all_bb = stock_usage["all_building_blocks"]
+                rep_stocks_all_in_stock_bb = stock_usage["all_in_stock_building_blocks"]
+
+            if is_solved:
+                status = "solved"
+            elif n_stored_partial > 0:
+                status = "partially solved"
+            else:
+                status = "unsolved"
+
+            prof = rec.get("profiling") or {}
+            rows.append(
+                {
+                    "source_file": path.name,
+                    "target": rec.get("target", ""),
+                    "status": status,
+                    "is_solved": is_solved,
+                    "n_steps": rep_steps,
+                    "record_steps": int(rec.get("number_of_steps", 0) or 0),
+                    "state_score": float(rec.get("top_score", 0.0) or 0.0),
+                    "stock_availability": rep_stock_avail,
+                    "precursors_in_stock": rep_prec_in_stock,
+                    "precursors_total": rep_prec_total,
+                    "stocks_contributing": rep_stocks_contributing,
+                    "stocks_all_building_blocks": rep_stocks_all_bb,
+                    "stocks_all_in_stock_building_blocks": rep_stocks_all_in_stock_bb,
+                    "is_single_vendor": bool(rep_stocks_all_bb),
+                    "n_routes_total": int(rec.get("number_of_routes", 0) or 0),
+                    "n_routes_solved": int(rec.get("number_of_solved_routes", 0) or 0),
+                    "n_stored_trees": len(trees),
+                    "n_stored_solved": n_stored_solved,
+                    "n_stored_partial": n_stored_partial,
+                    "n_stored_unsolved": n_stored_unsolved,
+                    "first_solution_iteration": int(
+                        rec.get("first_solution_iteration", 0) or 0
+                    ),
+                    "best_route_iteration": rep_created_iter,
+                    "total_iterations": int(prof.get("iterations", 0) or 0),
+                    "search_time": float(rec.get("search_time", 0.0) or 0.0),
+                    "first_solution_time": float(
+                        rec.get("first_solution_time", 0.0) or 0.0
+                    ),
+                }
+            )
+
+    return pd.DataFrame(rows)
+
+
+def summarize_global_statistics(
+    stats_df: pd.DataFrame,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Build status breakdown and numeric distribution summary tables from ``stats_df``.
+
+    Returns ``(status_summary_df, numeric_summary_df)``.
+    """
+    if stats_df.empty:
+        return pd.DataFrame(), pd.DataFrame()
+
+    total_targets = len(stats_df)
+    total_stored_routes = int(stats_df["n_stored_trees"].sum())
+    route_col_map = {
+        "solved": "n_stored_solved",
+        "partially solved": "n_stored_partial",
+        "unsolved": "n_stored_unsolved",
+    }
+
+    status_rows: list[dict[str, Any]] = []
+    for status in STATUS_ORDER:
+        sub = stats_df[stats_df["status"] == status]
+        n_tgt = len(sub)
+        n_routes = int(stats_df[route_col_map[status]].sum())
+        solved_iters = (
+            sub.loc[sub["first_solution_iteration"] > 0, "first_solution_iteration"]
+            if status == "solved"
+            else pd.Series(dtype=float)
+        )
+        status_rows.append(
+            {
+                "Status": STATUS_LABELS[status],
+                "Targets": n_tgt,
+                "Targets (%)": round(100.0 * n_tgt / total_targets, 2) if total_targets else 0.0,
+                "Stored Routes": n_routes,
+                "Stored Routes (%)": (
+                    round(100.0 * n_routes / total_stored_routes, 2)
+                    if total_stored_routes
+                    else 0.0
+                ),
+                "Mean Steps": round(float(sub["n_steps"].mean()), 2) if n_tgt else None,
+                "Median Steps": round(float(sub["n_steps"].median()), 2) if n_tgt else None,
+                "Mean State Score": round(float(sub["state_score"].mean()), 4) if n_tgt else None,
+                "Median State Score": round(float(sub["state_score"].median()), 4) if n_tgt else None,
+                "Median 1st Sol. Iter": (
+                    round(float(solved_iters.median()), 1) if not solved_iters.empty else None
+                ),
+            }
+        )
+
+    all_solved_iters = stats_df.loc[
+        stats_df["first_solution_iteration"] > 0, "first_solution_iteration"
+    ]
+    status_rows.append(
+        {
+            "Status": "Total / All",
+            "Targets": total_targets,
+            "Targets (%)": 100.0,
+            "Stored Routes": total_stored_routes,
+            "Stored Routes (%)": 100.0 if total_stored_routes else 0.0,
+            "Mean Steps": round(float(stats_df["n_steps"].mean()), 2),
+            "Median Steps": round(float(stats_df["n_steps"].median()), 2),
+            "Mean State Score": round(float(stats_df["state_score"].mean()), 4),
+            "Median State Score": round(float(stats_df["state_score"].median()), 4),
+            "Median 1st Sol. Iter": (
+                round(float(all_solved_iters.median()), 1)
+                if not all_solved_iters.empty
+                else None
+            ),
+        }
+    )
+    status_summary_df = pd.DataFrame(status_rows)
+
+    def _quantiles_row(label: str, series: pd.Series, decimals: int = 2) -> dict[str, Any]:
+        clean = pd.to_numeric(series, errors="coerce").dropna()
+        if clean.empty:
+            return {
+                "Metric": label,
+                "Count": 0,
+                "Mean": None,
+                "Std": None,
+                "Min": None,
+                "25%": None,
+                "Median": None,
+                "75%": None,
+                "90%": None,
+                "Max": None,
+            }
+        return {
+            "Metric": label,
+            "Count": int(len(clean)),
+            "Mean": round(float(clean.mean()), decimals),
+            "Std": round(float(clean.std(ddof=1)), decimals) if len(clean) > 1 else 0.0,
+            "Min": round(float(clean.min()), decimals),
+            "25%": round(float(clean.quantile(0.25)), decimals),
+            "Median": round(float(clean.median()), decimals),
+            "75%": round(float(clean.quantile(0.75)), decimals),
+            "90%": round(float(clean.quantile(0.90)), decimals),
+            "Max": round(float(clean.max()), decimals),
+        }
+
+    solved_df = stats_df[stats_df["status"] == "solved"]
+    numeric_rows = [
+        _quantiles_row("Steps (all targets)", stats_df["n_steps"], decimals=2),
+        _quantiles_row("Steps (solved targets)", solved_df["n_steps"], decimals=2),
+        _quantiles_row("State score (all targets)", stats_df["state_score"], decimals=4),
+        _quantiles_row(
+            "Needed iterations to 1st solution (solved)",
+            solved_df.loc[
+                solved_df["first_solution_iteration"] > 0, "first_solution_iteration"
+            ],
+            decimals=1,
+        ),
+        _quantiles_row(
+            "Best-route creation iteration (solved)",
+            solved_df["best_route_iteration"],
+            decimals=1,
+        ),
+        _quantiles_row(
+            "Total MCTS iterations run (all targets)",
+            stats_df["total_iterations"],
+            decimals=1,
+        ),
+    ]
+    numeric_summary_df = pd.DataFrame(numeric_rows)
+    return status_summary_df, numeric_summary_df
+
+
+def plot_global_statistics(
+    stats_df: pd.DataFrame,
+    figsize: tuple[float, float] = (14, 10),
+) -> Any:
+    """Create a 2x2 matplotlib Figure of global AiZynthFinder route statistics.
+
+    Uses ``Figure`` + ``FigureCanvasAgg`` directly for thread-safe headless rendering.
+    """
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+    from matplotlib.ticker import FuncFormatter
+
+    fig = Figure(figsize=figsize)
+    FigureCanvasAgg(fig)
+    axes = fig.subplots(2, 2)
+
+    if stats_df.empty:
+        for ax in axes.flat:
+            ax.text(0.5, 0.5, "No records available", ha="center", va="center")
+            ax.set_axis_off()
+        fig.tight_layout()
+        return fig
+
+    total_n = len(stats_df)
+    n_files = stats_df["source_file"].nunique() if "source_file" in stats_df.columns else 0
+    fig.suptitle(
+        f"Global AiZynthFinder Route Statistics ({total_n:,} targets across {n_files:,} batch files)",
+        fontsize=14,
+        fontweight="bold",
+        y=0.99,
+    )
+
+    # Panel 1: Unsolved vs Partially Solved vs Fully Solved
+    ax_status = axes[0, 0]
+    counts = [int((stats_df["status"] == s).sum()) for s in STATUS_ORDER]
+    labels = [STATUS_LABELS[s] for s in STATUS_ORDER]
+    colors = [STATUS_COLORS[s] for s in STATUS_ORDER]
+    bars = ax_status.bar(labels, counts, color=colors, edgecolor="white", width=0.58)
+    ax_status.set_title("Route Resolution Status")
+    ax_status.set_ylabel("Number of targets")
+    ax_status.grid(axis="y", linestyle="--", alpha=0.35)
+    ax_status.set_ylim(0, max(counts) * 1.18 if max(counts) > 0 else 1)
+    for bar, cnt in zip(bars, counts):
+        pct = 100.0 * cnt / total_n if total_n else 0.0
+        ax_status.text(
+            bar.get_x() + bar.get_width() / 2.0,
+            bar.get_height(),
+            f"{cnt:,}\n({pct:.1f}%)",
+            ha="center",
+            va="bottom",
+            fontsize=9,
+            fontweight="bold",
+        )
+
+    # Panel 2: Histogram of Number of Steps (discrete integer bins, stacked by status)
+    ax_steps = axes[0, 1]
+    max_step = int(stats_df["n_steps"].max()) if not stats_df["n_steps"].empty else 0
+    step_values = np.arange(0, max_step + 1)
+    bottom = np.zeros(len(step_values), dtype=float)
+    for status in STATUS_ORDER:
+        sub = stats_df[stats_df["status"] == status]
+        vc = sub["n_steps"].value_counts()
+        heights = np.array([vc.get(k, 0) for k in step_values], dtype=float)
+        if heights.sum() > 0:
+            ax_steps.bar(
+                step_values,
+                heights,
+                bottom=bottom,
+                color=STATUS_COLORS[status],
+                label=STATUS_LABELS[status],
+                edgecolor="white",
+                width=0.8,
+            )
+            bottom += heights
+    ax_steps.set_title("Histogram of Number of Steps")
+    ax_steps.set_xlabel("Number of reaction steps (representative route)")
+    ax_steps.set_ylabel("Number of targets")
+    ax_steps.set_xticks(step_values)
+    ax_steps.grid(axis="y", linestyle="--", alpha=0.35)
+    ax_steps.legend(frameon=False, fontsize=9)
+
+    # Panel 3: Distribution of State Scores (stacked by status)
+    ax_score = axes[1, 0]
+    score_series = []
+    score_colors = []
+    score_labels = []
+    for status in STATUS_ORDER:
+        vals = stats_df.loc[stats_df["status"] == status, "state_score"].dropna().to_numpy()
+        if len(vals) > 0:
+            score_series.append(vals)
+            score_colors.append(STATUS_COLORS[status])
+            score_labels.append(STATUS_LABELS[status])
+    if score_series:
+        bins = np.linspace(0.0, 1.0, 41)
+        ax_score.hist(
+            score_series,
+            bins=bins,
+            stacked=True,
+            color=score_colors,
+            label=score_labels,
+            edgecolor="white",
+            linewidth=0.4,
+        )
+        ax_score.legend(frameon=False, fontsize=9)
+    ax_score.set_title("Distribution of State Scores")
+    ax_score.set_xlabel("Top state score")
+    ax_score.set_ylabel("Number of targets")
+    ax_score.set_xlim(0.0, 1.02)
+    ax_score.grid(axis="y", linestyle="--", alpha=0.35)
+
+    # Panel 4: Distribution of Needed Iteration Steps (first_solution_iteration, solved targets)
+    ax_iter = axes[1, 1]
+    solved_iters = (
+        stats_df.loc[
+            (stats_df["status"] == "solved") & (stats_df["first_solution_iteration"] > 0),
+            "first_solution_iteration",
+        ]
+        .dropna()
+        .to_numpy(dtype=float)
+    )
+    ax_iter.set_title("Needed Iterations to First Solution (Solved Targets)")
+    ax_iter.set_xlabel("First solution iteration")
+    ax_iter.set_ylabel("Number of solved targets")
+    if len(solved_iters) == 0:
+        ax_iter.text(
+            0.5,
+            0.5,
+            "No solved targets available",
+            ha="center",
+            va="center",
+            transform=ax_iter.transAxes,
+            color="#555",
+        )
+    else:
+        min_it = max(1.0, float(solved_iters.min()))
+        max_it = float(solved_iters.max())
+        use_log = max_it / min_it >= 20.0
+        if use_log:
+            bins_it = np.geomspace(min_it, max_it * 1.05, 30)
+            ax_iter.hist(
+                solved_iters,
+                bins=bins_it,
+                color="#2563eb",
+                alpha=0.85,
+                edgecolor="white",
+                linewidth=0.5,
+            )
+            ax_iter.set_xscale("log")
+            ax_iter.xaxis.set_major_formatter(
+                FuncFormatter(lambda x, _pos: f"{int(x):,}" if x >= 1 else f"{x:g}")
+            )
+        else:
+            bins_it = np.arange(int(min_it), int(max_it) + 2) - 0.5
+            ax_iter.hist(
+                solved_iters,
+                bins=bins_it,
+                color="#2563eb",
+                alpha=0.85,
+                edgecolor="white",
+                linewidth=0.5,
+            )
+
+        med_it = float(np.median(solved_iters))
+        mean_it = float(np.mean(solved_iters))
+        ax_iter.axvline(
+            med_it,
+            color="#15803d",
+            linestyle="--",
+            linewidth=1.6,
+            label=f"Median = {med_it:.1f}",
+        )
+        ax_iter.axvline(
+            mean_it,
+            color="#d97706",
+            linestyle=":",
+            linewidth=1.8,
+            label=f"Mean = {mean_it:.1f}",
+        )
+        ax_iter.legend(frameon=False, fontsize=9)
+        ax_iter.grid(axis="y", linestyle="--", alpha=0.35)
+
+    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.96))
+    return fig
+
+
+def _format_stock_combo_label(combo: tuple[str, ...]) -> str:
+    if not combo:
+        return "Multi-vendor required"
+    if len(combo) == 1:
+        return f"{combo[0]} only"
+    return " + ".join(combo)
+
+
+def _normalize_stock_tuple(value: Any) -> tuple[str, ...]:
+    if isinstance(value, tuple):
+        return value
+    if isinstance(value, (list, set)):
+        return tuple(sorted(str(v) for v in value if v))
+    return ()
+
+
+def summarize_stock_statistics(
+    stats_df: pd.DataFrame,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Summarize stock catalog usage and single-vendor coverage for solved & partial routes."""
+    required_cols = {
+        "status",
+        "stocks_contributing",
+        "stocks_all_building_blocks",
+        "stocks_all_in_stock_building_blocks",
+    }
+    if stats_df.empty or not required_cols.issubset(stats_df.columns):
+        return pd.DataFrame(), pd.DataFrame()
+
+    solved_df = stats_df[stats_df["status"] == "solved"]
+    partial_df = stats_df[stats_df["status"] == "partially solved"]
+    n_solved = len(solved_df)
+    n_partial = len(partial_df)
+    n_combined = n_solved + n_partial
+    if n_combined == 0:
+        return pd.DataFrame(), pd.DataFrame()
+
+    contrib_solved: Counter[str] = Counter()
+    all_bb_solved: Counter[str] = Counter()
+    exclusive_all_bb_solved: Counter[str] = Counter()
+    solved_combos: Counter[tuple[str, ...]] = Counter()
+
+    for contrib_raw, all_bb_raw in zip(
+        solved_df["stocks_contributing"],
+        solved_df["stocks_all_building_blocks"],
+    ):
+        contrib = _normalize_stock_tuple(contrib_raw)
+        all_bb = _normalize_stock_tuple(all_bb_raw)
+        for stock in contrib:
+            contrib_solved[stock] += 1
+        for stock in all_bb:
+            all_bb_solved[stock] += 1
+        if len(all_bb) == 1:
+            exclusive_all_bb_solved[all_bb[0]] += 1
+        solved_combos[all_bb] += 1
+
+    contrib_partial: Counter[str] = Counter()
+    all_in_stock_partial: Counter[str] = Counter()
+    partial_in_stock_combos: Counter[tuple[str, ...]] = Counter()
+    n_partial_no_stock = 0
+    n_partial_single_in_stock = 0
+    n_partial_multi_in_stock = 0
+
+    for contrib_raw, all_in_raw in zip(
+        partial_df["stocks_contributing"],
+        partial_df["stocks_all_in_stock_building_blocks"],
+    ):
+        contrib = _normalize_stock_tuple(contrib_raw)
+        all_in = _normalize_stock_tuple(all_in_raw)
+        if not contrib:
+            n_partial_no_stock += 1
+            continue
+        for stock in contrib:
+            contrib_partial[stock] += 1
+        if all_in:
+            n_partial_single_in_stock += 1
+            partial_in_stock_combos[all_in] += 1
+            for stock in all_in:
+                all_in_stock_partial[stock] += 1
+        else:
+            n_partial_multi_in_stock += 1
+
+    all_stocks = sorted(
+        set(contrib_solved)
+        | set(all_bb_solved)
+        | set(contrib_partial)
+        | set(all_in_stock_partial)
+    )
+
+    usage_rows: list[dict[str, Any]] = []
+    for stock in all_stocks:
+        c_sol = contrib_solved.get(stock, 0)
+        a_sol = all_bb_solved.get(stock, 0)
+        ex_sol = exclusive_all_bb_solved.get(stock, 0)
+        c_par = contrib_partial.get(stock, 0)
+        a_par = all_in_stock_partial.get(stock, 0)
+        c_tot = c_sol + c_par
+        usage_rows.append(
+            {
+                "Stock": stock,
+                "Contributed (Solved + Partial)": c_tot,
+                "Contributed (Solved + Partial %)": round(100.0 * c_tot / n_combined, 2),
+                "Contributed (Solved)": c_sol,
+                "Contributed (Solved %)": round(100.0 * c_sol / n_solved, 2) if n_solved else 0.0,
+                "All BBs (Solved)": a_sol,
+                "All BBs (Solved %)": round(100.0 * a_sol / n_solved, 2) if n_solved else 0.0,
+                "Exclusive All BBs (Solved)": ex_sol,
+                "Contributed (Partial)": c_par,
+                "Contributed (Partial %)": round(100.0 * c_par / n_partial, 2) if n_partial else 0.0,
+                "All In-Stock BBs (Partial)": a_par,
+                "All In-Stock BBs (Partial %)": round(100.0 * a_par / n_partial, 2) if n_partial else 0.0,
+            }
+        )
+
+    stock_usage_df = pd.DataFrame(usage_rows)
+    if not stock_usage_df.empty:
+        stock_usage_df = stock_usage_df.sort_values(
+            by=["All BBs (Solved)", "Contributed (Solved + Partial)", "Stock"],
+            ascending=[False, False, True],
+        ).reset_index(drop=True)
+
+    def _summarize_combos(combo_counter: Counter[tuple[str, ...]], max_items: int = 5) -> str:
+        items = [
+            (combo, cnt)
+            for combo, cnt in combo_counter.most_common()
+            if combo and cnt > 0
+        ]
+        if not items:
+            return "-"
+        shown = items[:max_items]
+        parts = [f"{_format_stock_combo_label(c)}: {cnt:,}" for c, cnt in shown]
+        if len(items) > max_items:
+            rest = sum(cnt for _, cnt in items[max_items:])
+            parts.append(f"Other: {rest:,}")
+        return "; ".join(parts)
+
+    coverage_rows: list[dict[str, Any]] = []
+    if n_solved > 0:
+        n_solved_single = sum(cnt for combo, cnt in solved_combos.items() if combo)
+        n_solved_multi = n_solved - n_solved_single
+        coverage_rows.append(
+            {
+                "Route Group": "Solved",
+                "Vendor Coverage": "Single vendor (all BBs from 1 stock)",
+                "Routes": n_solved_single,
+                "% of Group": round(100.0 * n_solved_single / n_solved, 2),
+                "Details": _summarize_combos(solved_combos),
+            }
+        )
+        coverage_rows.append(
+            {
+                "Route Group": "Solved",
+                "Vendor Coverage": "Multi-vendor required (no single stock covers all BBs)",
+                "Routes": n_solved_multi,
+                "% of Group": round(100.0 * n_solved_multi / n_solved, 2),
+                "Details": "Building blocks require >=2 stocks (or missing stock info)",
+            }
+        )
+
+    if n_partial > 0:
+        coverage_rows.append(
+            {
+                "Route Group": "Partially solved",
+                "Vendor Coverage": "Single vendor covers all in-stock BBs",
+                "Routes": n_partial_single_in_stock,
+                "% of Group": round(100.0 * n_partial_single_in_stock / n_partial, 2),
+                "Details": _summarize_combos(partial_in_stock_combos),
+            }
+        )
+        coverage_rows.append(
+            {
+                "Route Group": "Partially solved",
+                "Vendor Coverage": "Multi-vendor needed for in-stock BBs",
+                "Routes": n_partial_multi_in_stock,
+                "% of Group": round(100.0 * n_partial_multi_in_stock / n_partial, 2),
+                "Details": "In-stock precursors span >=2 stocks",
+            }
+        )
+        coverage_rows.append(
+            {
+                "Route Group": "Partially solved",
+                "Vendor Coverage": "No in-stock BBs",
+                "Routes": n_partial_no_stock,
+                "% of Group": round(100.0 * n_partial_no_stock / n_partial, 2),
+                "Details": "0 precursors matched any stock catalog",
+            }
+        )
+
+    vendor_coverage_df = pd.DataFrame(coverage_rows)
+    return stock_usage_df, vendor_coverage_df
+
+
+def plot_stock_statistics(
+    stats_df: pd.DataFrame,
+    figsize: tuple[float, float] = (14, 5.5),
+) -> Any:
+    """Create a 1x2 matplotlib Figure of stock contributions and single-vendor coverage.
+
+    Uses ``Figure`` + ``FigureCanvasAgg`` directly for thread-safe headless rendering.
+    """
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+
+    fig = Figure(figsize=figsize)
+    FigureCanvasAgg(fig)
+    axes = fig.subplots(1, 2)
+
+    stock_usage_df, _ = summarize_stock_statistics(stats_df)
+    if stock_usage_df.empty:
+        for ax in axes.flat:
+            ax.text(
+                0.5,
+                0.5,
+                "No stock data available for solved or partially solved routes",
+                ha="center",
+                va="center",
+                color="#555",
+            )
+            ax.set_axis_off()
+        fig.tight_layout()
+        return fig
+
+    solved_df = stats_df[stats_df["status"] == "solved"]
+    partial_df = stats_df[stats_df["status"] == "partially solved"]
+    n_solved = len(solved_df)
+    n_partial = len(partial_df)
+
+    # Panel 1: Per-stock contribution vs. all-building-block single-vendor coverage
+    ax_bar = axes[0]
+    stocks = list(stock_usage_df["Stock"])
+    x = np.arange(len(stocks))
+    width = 0.26
+
+    c_solved = stock_usage_df["Contributed (Solved)"].to_numpy(dtype=float)
+    a_solved = stock_usage_df["All BBs (Solved)"].to_numpy(dtype=float)
+    c_partial = stock_usage_df["Contributed (Partial)"].to_numpy(dtype=float)
+
+    bars_cs = ax_bar.bar(
+        x - width,
+        c_solved,
+        width=width,
+        color="#3b82f6",
+        edgecolor="white",
+        label="Contributed (Solved)",
+    )
+    bars_as = ax_bar.bar(
+        x,
+        a_solved,
+        width=width,
+        color="#15803d",
+        edgecolor="#052e16",
+        linewidth=0.8,
+        label="All BBs — Single Vendor (Solved)",
+    )
+    bars_cp = ax_bar.bar(
+        x + width,
+        c_partial,
+        width=width,
+        color="#d97706",
+        edgecolor="white",
+        label="Contributed (Partially Solved)",
+    )
+
+    max_val = max(
+        float(c_solved.max()) if len(c_solved) else 0.0,
+        float(a_solved.max()) if len(a_solved) else 0.0,
+        float(c_partial.max()) if len(c_partial) else 0.0,
+    )
+    ax_bar.set_ylim(0, max_val * 1.22 if max_val > 0 else 1)
+
+    for bar, val in zip(bars_cs, c_solved):
+        if val > 0:
+            ax_bar.text(
+                bar.get_x() + bar.get_width() / 2.0,
+                val,
+                f"{int(val):,}",
+                ha="center",
+                va="bottom",
+                fontsize=8,
+                color="#1d4ed8",
+            )
+    top_all_bb = float(a_solved.max()) if len(a_solved) else 0.0
+    for bar, val in zip(bars_as, a_solved):
+        if val > 0:
+            pct = 100.0 * val / n_solved if n_solved else 0.0
+            prefix = "★ " if (top_all_bb > 0 and val == top_all_bb) else ""
+            ax_bar.text(
+                bar.get_x() + bar.get_width() / 2.0,
+                val,
+                f"{prefix}{int(val):,}\n({pct:.1f}%)",
+                ha="center",
+                va="bottom",
+                fontsize=8.5,
+                fontweight="bold",
+                color="#14532d",
+            )
+    for bar, val in zip(bars_cp, c_partial):
+        if val > 0:
+            ax_bar.text(
+                bar.get_x() + bar.get_width() / 2.0,
+                val,
+                f"{int(val):,}",
+                ha="center",
+                va="bottom",
+                fontsize=8,
+                color="#b45309",
+            )
+
+    ax_bar.set_title("Per-Stock Contributions vs. Full-Route Coverage (All BBs)")
+    ax_bar.set_ylabel("Number of routes (representative per target)")
+    ax_bar.set_xticks(x)
+    rotate_labels = len(stocks) > 4 or any(len(s) > 14 for s in stocks)
+    ax_bar.set_xticklabels(
+        stocks,
+        rotation=25 if rotate_labels else 0,
+        ha="right" if rotate_labels else "center",
+    )
+    ax_bar.grid(axis="y", linestyle="--", alpha=0.35)
+    ax_bar.legend(frameon=False, fontsize=8.5)
+
+    # Panel 2: Single-vendor vs. multi-vendor coverage breakdown
+    ax_cov = axes[1]
+    if n_solved > 0:
+        combo_counts: Counter[tuple[str, ...]] = Counter(
+            _normalize_stock_tuple(v) for v in solved_df["stocks_all_building_blocks"]
+        )
+        n_single = sum(cnt for combo, cnt in combo_counts.items() if combo)
+        n_multi = combo_counts.get((), 0)
+        single_pct = 100.0 * n_single / n_solved
+
+        single_items = [
+            (combo, cnt)
+            for combo, cnt in combo_counts.most_common()
+            if combo and cnt > 0
+        ]
+        max_combos = 8
+        bar_labels: list[str] = []
+        bar_values: list[int] = []
+        bar_colors: list[str] = []
+        for idx_c, (combo, cnt) in enumerate(single_items[:max_combos]):
+            bar_labels.append(_format_stock_combo_label(combo))
+            bar_values.append(cnt)
+            if len(combo) == 1:
+                bar_colors.append("#15803d" if idx_c == 0 else "#16a34a")
+            else:
+                bar_colors.append("#4ade80")
+        if len(single_items) > max_combos:
+            bar_labels.append("Other single-vendor combos")
+            bar_values.append(sum(cnt for _, cnt in single_items[max_combos:]))
+            bar_colors.append("#86efac")
+        if n_multi > 0:
+            bar_labels.append("Multi-vendor required")
+            bar_values.append(n_multi)
+            bar_colors.append("#dc2626")
+
+        y_pos = np.arange(len(bar_labels))
+        bars_h = ax_cov.barh(
+            y_pos,
+            bar_values,
+            color=bar_colors,
+            edgecolor="white",
+            height=0.62,
+        )
+        ax_cov.set_yticks(y_pos)
+        ax_cov.set_yticklabels(bar_labels, fontsize=9)
+        ax_cov.invert_yaxis()
+        max_h = max(bar_values) if bar_values else 1
+        ax_cov.set_xlim(0, max_h * 1.28)
+        for bar, val, lbl in zip(bars_h, bar_values, bar_labels):
+            pct = 100.0 * val / n_solved
+            ax_cov.text(
+                val + max_h * 0.015,
+                bar.get_y() + bar.get_height() / 2.0,
+                f"{val:,} ({pct:.1f}%)",
+                va="center",
+                ha="left",
+                fontsize=8.5,
+                fontweight="bold" if lbl != "Multi-vendor required" else "normal",
+            )
+        ax_cov.set_title(
+            f"Solved Routes: Single-Vendor ({single_pct:.1f}%) vs. Multi-Vendor ({100.0 - single_pct:.1f}%)"
+        )
+        ax_cov.set_xlabel("Number of solved routes")
+        ax_cov.grid(axis="x", linestyle="--", alpha=0.35)
+    elif n_partial > 0:
+        n_no = sum(
+            1
+            for v in partial_df["stocks_contributing"]
+            if not _normalize_stock_tuple(v)
+        )
+        n_s = sum(
+            1
+            for v in partial_df["stocks_all_in_stock_building_blocks"]
+            if _normalize_stock_tuple(v)
+        )
+        n_m = n_partial - n_no - n_s
+        p_labels = [
+            "Single vendor\n(all in-stock BBs)",
+            "Multi-vendor\n(in-stock BBs)",
+            "No in-stock BBs",
+        ]
+        p_vals = [n_s, n_m, n_no]
+        p_cols = ["#16a34a", "#d97706", "#9ca3af"]
+        y_pos = np.arange(len(p_labels))
+        bars_h = ax_cov.barh(y_pos, p_vals, color=p_cols, edgecolor="white", height=0.58)
+        ax_cov.set_yticks(y_pos)
+        ax_cov.set_yticklabels(p_labels, fontsize=9)
+        ax_cov.invert_yaxis()
+        max_h = max(p_vals) if max(p_vals) > 0 else 1
+        ax_cov.set_xlim(0, max_h * 1.28)
+        for bar, val in zip(bars_h, p_vals):
+            pct = 100.0 * val / n_partial
+            ax_cov.text(
+                val + max_h * 0.015,
+                bar.get_y() + bar.get_height() / 2.0,
+                f"{val:,} ({pct:.1f}%)",
+                va="center",
+                ha="left",
+                fontsize=8.5,
+            )
+        ax_cov.set_title("Partially Solved Routes: In-Stock Vendor Coverage (0 Solved)")
+        ax_cov.set_xlabel("Number of partially solved routes")
+        ax_cov.grid(axis="x", linestyle="--", alpha=0.35)
+    else:
+        ax_cov.text(
+            0.5,
+            0.5,
+            "No solved routes available",
+            ha="center",
+            va="center",
+            color="#555",
+        )
+        ax_cov.set_axis_off()
+
+    fig.suptitle(
+        "Stock Catalog Usage & Single-Vendor Route Coverage",
+        fontsize=13,
+        fontweight="bold",
+        y=0.99,
+    )
+    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.94))
+    return fig
+
+
+def _build_stock_highlight_html(
+    stats_df: pd.DataFrame,
+    stock_usage_df: pd.DataFrame,
+) -> str:
+    """Build an HTML callout banner highlighting single-vendor full-route coverage."""
+    solved_df = stats_df[stats_df["status"] == "solved"]
+    n_solved = len(solved_df)
+    n_partial = int((stats_df["status"] == "partially solved").sum())
+
+    if n_solved > 0:
+        n_single = int(
+            solved_df["stocks_all_building_blocks"]
+            .map(lambda v: len(_normalize_stock_tuple(v)) > 0)
+            .sum()
+        )
+        single_pct = 100.0 * n_single / n_solved
+        full_cov_rows = stock_usage_df[stock_usage_df["All BBs (Solved)"] > 0]
+        if not full_cov_rows.empty:
+            stock_chips: list[str] = []
+            for rank_i, (_, row) in enumerate(full_cov_rows.iterrows()):
+                s_name = html.escape(str(row["Stock"]))
+                cnt = int(row["All BBs (Solved)"])
+                pct = float(row["All BBs (Solved %)"])
+                excl = int(row["Exclusive All BBs (Solved)"])
+                excl_part = f"; {excl:,} exclusive" if excl > 0 else ""
+                if rank_i == 0:
+                    stock_chips.append(
+                        f"<span style='background:#dcfce7;color:#14532d;padding:2px 7px;"
+                        f"border-radius:4px;font-weight:700;border:1px solid #86efac;'>"
+                        f"★ {s_name}: {cnt:,} ({pct:.1f}%{excl_part})</span>"
+                    )
+                else:
+                    stock_chips.append(
+                        f"<span style='background:#f0fdf4;color:#166534;padding:2px 7px;"
+                        f"border-radius:4px;border:1px solid #bbf7d0;'>"
+                        f"{s_name}: {cnt:,} ({pct:.1f}%{excl_part})</span>"
+                    )
+            chips_html = " &nbsp; ".join(stock_chips)
+        else:
+            chips_html = "<em>No single stock covered all building blocks of any solved route.</em>"
+
+        return (
+            "<div style='background:#f8fafc;border-left:4px solid #15803d;"
+            "padding:10px 14px;margin:8px 0 12px 0;line-height:1.6;'>"
+            f"<strong>Single-vendor solved routes:</strong> "
+            f"<span style='color:#15803d;font-weight:700;'>{n_single:,} / {n_solved:,} ({single_pct:.1f}%)</span> "
+            f"can be sourced completely from one vendor "
+            f"({n_solved - n_single:,} require multiple vendors).<br>"
+            f"<strong>Stocks covering ALL building blocks of a solved route:</strong> "
+            f"{chips_html}"
+            "</div>"
+        )
+
+    top_partial = stock_usage_df.sort_values(
+        by=["All In-Stock BBs (Partial)", "Contributed (Partial)"],
+        ascending=[False, False],
+    )
+    top_row = top_partial.iloc[0]
+    s_name = html.escape(str(top_row["Stock"]))
+    return (
+        "<div style='background:#fffbeb;border-left:4px solid #d97706;"
+        "padding:10px 14px;margin:8px 0 12px 0;line-height:1.6;'>"
+        f"<strong>No fully solved routes ({n_partial:,} partially solved):</strong> "
+        f"Top stock covering all in-stock building blocks of partial routes is "
+        f"<strong>{s_name}</strong> ({int(top_row['All In-Stock BBs (Partial)']):,} / {n_partial:,}, "
+        f"{float(top_row['All In-Stock BBs (Partial %)']):.1f}%)."
+        "</div>"
+    )

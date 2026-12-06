@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "azf-route-viz"
 version = "0.1.0"
-description = "Interactive Jupyter light-script route visualizer for AiZynthFinder outputs from REINVENT runs"
+description = "Interactive Jupyter notebook and FastAPI web service for visualizing AiZynthFinder synthesis routes from REINVENT runs"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
@@ -25,12 +25,24 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+web = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+]
 dev = [
     "pytest>=7.0",
+    "httpx>=0.24",
 ]
 
+[project.scripts]
+azf-route-viz = "azf_route_viz.api:main"
+
 [tool.setuptools]
+packages = ["azf_route_viz"]
 py-modules = ["azf_route_utils"]
+
+[tool.setuptools.package-data]
+azf_route_viz = ["templates/*", "static/*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

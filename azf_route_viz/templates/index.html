@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AiZynthFinder Route Visualizer</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="app-header">
+    <div class="header-inner">
+      <div>
+        <h1>AiZynthFinder Synthesis Route Visualizer</h1>
+        <p class="subtitle">
+          Interactive REINVENT top-molecule explorer, retrosynthesis route viewer, and batch statistics dashboard
+        </p>
+      </div>
+      <div id="session-badge" class="session-badge hidden"></div>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Section 1: Input Selection -->
+    <section class="card" id="input-section">
+      <div class="section-header">
+        <h2>1. Select Input Files &amp; Top N</h2>
+        {% if allowed_root %}
+        <span class="root-pill" title="Filesystem access confined to root">Root: <code>{{ allowed_root }}</code></span>
+        {% endif %}
+      </div>
+
+      <form id="load-form" class="input-grid">
+        <div class="field-group">
+          <label for="csv-path">REINVENT Stage CSV (<code>*.csv</code>)</label>
+          <div class="path-input-row">
+            <input
+              id="csv-path"
+              name="csv_path"
+              type="text"
+              placeholder="/path/to/stage1_1.csv"
+              value="{{ default_csv }}"
+              required
+            />
+            <button type="button" class="btn btn-secondary" id="browse-csv-btn">Browse…</button>
+          </div>
+        </div>
+
+        <div class="field-group">
+          <label for="azf-dir">AiZynthFinder JSON Output Directory</label>
+          <div class="path-input-row">
+            <input
+              id="azf-dir"
+              name="azf_output_dir"
+              type="text"
+              placeholder="/path/to/reinvent-aizynthfinder-outputs"
+              value="{{ default_azf_dir }}"
+              required
+            />
+            <button type="button" class="btn btn-secondary" id="browse-dir-btn">Browse…</button>
+          </div>
+          <small id="sibling-hint" class="hint-text"></small>
+        </div>
+
+        <div class="field-group field-topn">
+          <label for="top-n">Top N Molecules</label>
+          <input
+            id="top-n"
+            name="top_n"
+            type="number"
+            min="1"
+            max="{{ max_top_n }}"
+            value="50"
+            required
+          />
+          <small class="hint-text">1–{{ max_top_n }}</small>
+        </div>
+
+        <div class="field-group field-submit">
+          <button type="submit" class="btn btn-primary" id="load-dataset-btn">Load Dataset</button>
+        </div>
+      </form>
+
+      <div id="input-error" class="alert alert-error hidden" role="alert"></div>
+      <div id="input-status" class="status-line hidden"></div>
+    </section>
+
+    <!-- Section 2: Molecule Grid (mols2grid-like, single selection) -->
+    <section class="card hidden" id="molecules-section">
+      <div class="section-header">
+        <h2>2. Top Molecules (Select One)</h2>
+        <div class="grid-controls">
+          <input
+            id="mol-search"
+            type="search"
+            placeholder="Filter by SMILES, Rank, or step…"
+            aria-label="Filter molecules"
+          />
+          <select id="mol-sort" aria-label="Sort molecules">
+            <option value="">Sort: Rank (default)</option>
+            <option value="Score:desc">Score (high → low)</option>
+            <option value="Score:asc">Score (low → high)</option>
+            <option value="step:asc">Step (low → high)</option>
+            <option value="step:desc">Step (high → low)</option>
+          </select>
+          <select id="mol-page-size" aria-label="Items per page">
+            <option value="12" selected>12 / page</option>
+            <option value="24">24 / page</option>
+            <option value="48">48 / page</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="manual-smiles-bar">
+        <label for="manual-smiles-input">Optional manual SMILES lookup:</label>
+        <input
+          id="manual-smiles-input"
+          type="text"
+          placeholder="Paste any SMILES string (including molecules outside Top N)…"
+        />
+        <button type="button" class="btn btn-secondary" id="manual-smiles-btn">Look Up SMILES</button>
+      </div>
+
+      <div id="molecules-grid" class="mol-grid" role="radiogroup" aria-label="Top molecules"></div>
+
+      <div class="pagination-bar">
+        <span id="pagination-info" class="muted"></span>
+        <div class="pagination-buttons">
+          <button type="button" class="btn btn-secondary" id="prev-page-btn">← Previous</button>
+          <button type="button" class="btn btn-secondary" id="next-page-btn">Next →</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 3: Route Viewer + Folded Tables -->
+    <section class="card hidden" id="route-section">
+      <div class="section-header">
+        <h2>3. Synthesis Route Viewer</h2>
+        <div id="route-actions" class="route-actions hidden">
+          <select id="route-select" aria-label="Select stored route"></select>
+          <a id="download-route-btn" class="btn btn-secondary" href="#" download>Download PNG</a>
+        </div>
+      </div>
+
+      <div id="route-loading" class="loading-box hidden">Loading synthesis route…</div>
+      <div id="route-error" class="alert alert-error hidden" role="alert"></div>
+      <div id="route-not-found" class="alert alert-warn hidden"></div>
+
+      <div id="route-content" class="hidden">
+        <div id="route-meta-bar" class="route-meta-bar"></div>
+        <div class="border-legend">
+          Border legend:
+          <span class="legend-instock">In stock (green)</span> |
+          <span class="legend-nonstock">Not in stock / unresolved leaf (orange)</span>
+        </div>
+        <div class="route-image-wrap">
+          <img id="route-image" alt="AiZynthFinder synthesis route" />
+        </div>
+
+        <div class="accordion-group">
+          <details class="fold-panel">
+            <summary>Precursors &amp; Stock Availability <span class="badge-count" id="count-precursors"></span></summary>
+            <div class="fold-body" id="table-precursors"></div>
+          </details>
+          <details class="fold-panel">
+            <summary>Reaction Steps Metadata <span class="badge-count" id="count-reactions"></span></summary>
+            <div class="fold-body" id="table-reactions"></div>
+          </details>
+          <details class="fold-panel">
+            <summary>Target &amp; Search Summary <span class="badge-count" id="count-target_summary"></span></summary>
+            <div class="fold-body" id="table-target_summary"></div>
+          </details>
+          <details class="fold-panel">
+            <summary>Stored Routes <span class="badge-count" id="count-stored_routes"></span></summary>
+            <div class="fold-body" id="table-stored_routes"></div>
+          </details>
+          <details class="fold-panel">
+            <summary>JSON Schema <span class="badge-count" id="count-json_schema"></span></summary>
+            <div class="fold-body" id="table-json_schema"></div>
+          </details>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 4: Global Statistics (Graphs displayed right away, tables folded by default) -->
+    <section class="card hidden" id="stats-section">
+      <div class="section-header">
+        <h2>4. Global Statistics Across All AiZynthFinder JSON Files</h2>
+        <span id="stats-summary-pill" class="muted"></span>
+      </div>
+
+      <div id="stats-loading" class="loading-box hidden">
+        Scanning batch JSON files and generating global &amp; stock statistics…
+      </div>
+      <div id="stats-error" class="alert alert-error hidden" role="alert"></div>
+
+      <div id="stats-content" class="hidden">
+        <div class="stats-plots">
+          <div class="plot-card">
+            <h3>Route Resolution, Steps, State Scores &amp; Iterations</h3>
+            <img id="global-stats-plot" alt="Global AiZynthFinder route statistics" />
+          </div>
+
+          <div id="stock-highlight-banner" class="hidden"></div>
+
+          <div class="plot-card hidden" id="stock-plot-card">
+            <h3>Stock Catalog Usage &amp; Single-Vendor Route Coverage</h3>
+            <img id="stock-stats-plot" alt="Stock catalog usage and single-vendor coverage" />
+          </div>
+        </div>
+
+        <div class="accordion-group">
+          <details class="fold-panel">
+            <summary>Global Route Resolution Statistics (Unsolved vs Partially Solved vs Fully Solved)</summary>
+            <div class="fold-body" id="table-status_summary"></div>
+          </details>
+          <details class="fold-panel">
+            <summary>Distribution Summary (Steps, State Scores &amp; Needed Iterations)</summary>
+            <div class="fold-body" id="table-numeric_summary"></div>
+          </details>
+          <details class="fold-panel">
+            <summary>Stock Usage Summary (Route Contributions &amp; All-Building-Block Coverage)</summary>
+            <div class="fold-body" id="table-stock_usage"></div>
+          </details>
+          <details class="fold-panel">
+            <summary>Single-Vendor vs. Multi-Vendor Route Coverage</summary>
+            <div class="fold-body" id="table-vendor_coverage"></div>
+          </details>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Server-side File/Directory Picker Modal -->
+  <div id="fs-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="fs-modal-title">
+    <div class="modal-backdrop" id="fs-modal-backdrop"></div>
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h3 id="fs-modal-title">Select Path</h3>
+        <button type="button" class="btn-close" id="fs-close-btn" aria-label="Close">×</button>
+      </div>
+      <div class="modal-path-bar">
+        <button type="button" class="btn btn-secondary" id="fs-up-btn">↑ Up</button>
+        <code id="fs-current-path" class="fs-current-path"></code>
+      </div>
+      <div id="fs-error" class="alert alert-error hidden"></div>
+      <div id="fs-entries" class="fs-entries"></div>
+      <div class="modal-footer">
+        <span id="fs-selection-preview" class="muted"></span>
+        <div class="modal-footer-actions">
+          <button type="button" class="btn btn-secondary" id="fs-cancel-btn">Cancel</button>
+          <button type="button" class="btn btn-primary" id="fs-choose-btn">Select</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

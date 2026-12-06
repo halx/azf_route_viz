@@ -2,36 +2,37 @@
 
 ## Project Goals
 
-Build and maintain a clean, interactive Jupyter notebook route visualizer for [AiZynthFinder](https://molecularai.github.io/aizynthfinder/) synthesis routes generated during REINVENT optimization runs.
+Build and maintain a clean, interactive route visualizer (Jupyter notebook + FastAPI web service sharing the `azf_route_viz` package) for [AiZynthFinder](https://molecularai.github.io/aizynthfinder/) synthesis routes generated during REINVENT optimization runs.
 
 ### Core Requirements
 1. **Light-script Jupyter notebook (`route_visualizer.py`)**: Written in Jupytext `py:light` format (standalone `.py` file; no paired `.ipynb` kept in repo).
-2. **Helper separation (`azf_route_utils.py`)**: All reusable data loading, JSON indexing/lookup, metadata extraction, and visualization helpers live in a separate Python module imported by the notebook.
+2. **Shared package + helper facade (`azf_route_viz/` & `azf_route_utils.py`)**: All reusable data loading, JSON indexing/lookup, metadata extraction, statistics, and rendering helpers live in `azf_route_viz/core.py` (with Jupyter-only widgets in `azf_route_viz/notebook.py`), re-exported by `azf_route_utils.py` for the notebook and tests.
 3. **Interactive input selection (`ipyfilechooser`)**: Choose the REINVENT stage CSV (`*.csv`) and AiZynthFinder JSON output directory (`show_only_dirs=True`) via widgets instead of hardcoded path variables (with automatic detection of sibling `reinvent-aizynthfinder-outputs/` directories and optional `AZF_CSV_PATH` / `AZF_OUTPUT_DIR` env vars for headless runs).
 4. **REINVENT CSV filtering**: Read a REINVENT stage CSV (e.g., `stage1_1.csv`), ignore invalid molecules (`SMILES_state == 0`), sort by `Score` descending, deduplicate via standard Pandas `drop_duplicates(subset=["SMILES"], keep="first")`, and take the top `N`.
 5. **Interactive molecule selection (live-update)**: Visualize top `N` scorers with `mols2grid`; ticking any checkbox updates the synthesis route viewer live via `MolGrid.widget.observe(..., names=["selection"])` and keeps Python state (`explorer.selected_smiles`, `explorer.lookup_result`, `explorer.route_idx`, `explorer.selection`) synced, with optional manual SMILES override.
 6. **Multi-file AiZynthFinder JSON lookup**: Look up the chosen SMILES across per-batch AiZynthFinder output files (`output-*.json.gz` or `.json`, e.g., `reinvent-aizynthfinder-outputs/`).
 7. **Route & metadata visualization**: Render the route selector and `aizynthfinder.reactiontree.ReactionTree` diagram **immediately below `mols2grid`**, followed by precursor stock catalogs, per-step reaction metadata, target-level search stats, and stored routes comparison. Partial (unresolved) routes are automatically surfaced ahead of 0-step root nodes, annotated as **`PARTIALLY SOLVED`**, with non-stock leaf nodes framed in orange (and in-stock precursors in green).
-8. **Global statistics across all batch JSON files**: Summarize and plot run-wide statistics across all AiZynthFinder output files (unsolved vs partially solved vs fully solved breakdown, histogram of reaction steps, state score distribution, and needed iteration steps to first solution).
+8. **Global statistics across all batch JSON files**: Summarize and plot run-wide statistics across all AiZynthFinder output files (unsolved vs partially solved vs fully solved breakdown, histogram of reaction steps, state score distribution, needed iteration steps to first solution, and stock catalog contribution & single-vendor full-route coverage for solved and partially solved routes).
+9. **FastAPI web service (`azf_route_viz.api`)**: Reuses the shared `azf_route_viz.core` layer to serve a local web UI (`127.0.0.1:8000` by default, optional `--root-dir` / `AZF_ALLOWED_ROOT`) with CSV/JSON dir selection, `top_n` (`1..1000`), single-select `mols2grid`-like molecule cards, live route viewer with folded-by-default metadata tables, and eagerly computed global & stock statistics graphs with folded-by-default summary tables.
 
 ## Environment & Tooling
 
 - **Conda environment**: `cazp` (`/data/miniforge3/envs/cazp`)
-- **Key libraries**: `aizynthfinder`, `rxnutils` (`reaction-utils`), `rdkit`, `pandas`, `numpy`, `matplotlib`, `mols2grid`, `ipywidgets`, `ipyfilechooser`, `jupytext`, `jupyter`, `PIL` (`pillow`), `pytest`
+- **Key libraries**: `aizynthfinder`, `rxnutils` (`reaction-utils`), `rdkit`, `pandas`, `numpy`, `matplotlib`, `mols2grid`, `ipywidgets`, `ipyfilechooser`, `jupytext`, `jupyter`, `PIL` (`pillow`), `fastapi`, `uvicorn`, `jinja2`, `httpx`, `pytest`
 - **Repository**: `https://github.com/halx/azf_route_viz` (`origin -> git@github.com:halx/azf_route_viz.git`, Apache-2.0 license)
 - **Git workflow**: Defer any `git push` until explicitly asked by the user.
 
 ## Architecture & Conventions
 
-- `azf_route_utils.py`: Reusable library module containing:
-  - CSV loading & top-N filtering (`canonicalize_smiles`, `load_top_molecules`, `select_mols2grid_columns`)
-  - Multi-file JSON indexing & lookup (`AiZynthOutputIndex`, `RouteLookupResult`, `inspect_json_schema`)
-  - Metadata extractors (`classify_route_status`, `select_default_route_idx`, `summarize_target_record`, `summarize_routes`, `extract_precursors_table`, `extract_reactions_table`)
-  - Rendering & Jupyter display helpers (`InputPathSelector`, `display_input_selectors`, `render_route_image`, `display_mols2grid`, `resolve_selected_smiles`, `display_route_viewer`, `LiveRouteExplorer`, `display_live_route_explorer`)
-  - Global batch statistics & plotting (`collect_global_statistics`, `summarize_global_statistics`, `plot_global_statistics`, `display_global_statistics`)
+- `azf_route_viz/`: Shared Python package:
+  - `azf_route_viz/core.py`: Shared domain logic (CSV loading & top-N filtering, sibling dir detection, thread-safe `AiZynthOutputIndex`, metadata extractors, RDKit SVG / `ReactionTree` PNG rendering, JSON table serialization, global & stock statistics, thread-safe `Figure`+`FigureCanvasAgg` plotting).
+  - `azf_route_viz/notebook.py`: Jupyter-only widget and display helpers (`InputPathSelector`, `LiveRouteExplorer`, `display_*`).
+  - `azf_route_viz/service.py`: FastAPI `SessionStore`, eager background stats worker, path validation (`AZF_ALLOWED_ROOT`), and filesystem browser.
+  - `azf_route_viz/api.py` + `templates/` + `static/`: FastAPI endpoints, Jinja2 HTML UI, and CLI (`azf-route-viz`).
+- `azf_route_utils.py`: Backward-compatible facade re-exporting `azf_route_viz.core` + `azf_route_viz.notebook` for `route_visualizer.py` and tests.
 - `route_visualizer.py`: Jupytext `py:light` notebook containing only configuration, markdown documentation, and concise calls into `azf_route_utils`.
-- `tests/test_azf_route_utils.py`: Unit and integration tests run via `pytest`.
-- `pyproject.toml`: PEP 621 package metadata (`azf-route-viz`, Apache-2.0 license, runtime + `dev` dependencies, `setuptools` `py-modules = ["azf_route_utils"]`, and pytest configuration).
+- `tests/test_azf_route_utils.py` & `tests/test_fastapi_service.py`: Unit, service, and integration tests run via `pytest`.
+- `pyproject.toml`: PEP 621 package metadata (`azf-route-viz`, Apache-2.0 license, runtime + `web` + `dev` dependencies, `azf-route-viz` script entrypoint, and pytest configuration).
 - `README.md`: Project overview, installation, usage, and testing documentation.
 - `LICENSE`: Apache License, Version 2.0.
 
@@ -39,12 +40,13 @@ Build and maintain a clean, interactive Jupyter notebook route visualizer for [A
 - **Fast imports**: Always import `ReactionTree` from `aizynthfinder.reactiontree` (imports in ~1.4s). Avoid importing `aizynthfinder.analysis` at startup, as it pulls in `pytorch_lightning` (>60s load time).
 - **AiZynthFinder JSON schema**: Batch files use pandas `orient="table"` JSON (`{"schema": ..., "data": [...]}`), typically gzipped (`.json.gz`). Schema contains 22 fields (`index`, `target`, `search_time`, `first_solution_time`, `first_solution_iteration`, `number_of_nodes`, `max_transforms`, `max_children`, `number_of_routes`, `number_of_solved_routes`, `top_score`, `is_solved`, `number_of_steps`, `number_of_precursors`, `number_of_precursors_in_stock`, `precursors_in_stock`, `precursors_not_in_stock`, `precursors_availability`, `policy_used_counts`, `profiling`, `stock_info`, `trees`). Note that `first_solution_time` may be typed as `integer` or `number` depending on whether any route solved in that batch.
 - **Fast-path + fallback lookup**: When the CSV `step` is known, `AiZynthOutputIndex.find()` checks `output-{step}.json.gz` (and `.json`) first (<10ms), falling back to a cached full-directory scan and RDKit canonical-SMILES match if needed.
+- **Thread-safe plotting & session state**: `plot_global_statistics()` and `plot_stock_statistics()` use `matplotlib.figure.Figure` + `FigureCanvasAgg` directly (avoiding GUI `tkagg` thread crashes under `uvicorn`), and `SessionStore` computes global/stock statistics eagerly in a background `ThreadPoolExecutor` with optional `AZF_ALLOWED_ROOT` path confinement.
 
 ## Verification Commands
 
 ```bash
-# Run unit and integration tests
-/data/miniforge3/envs/cazp/bin/pytest -v tests/test_azf_route_utils.py
+# Run unit, FastAPI, and integration tests
+/data/miniforge3/envs/cazp/bin/pytest -v
 
 # Verify Jupytext light-script conversion and headless execution (no pre-selected inputs)
 PYTHONPATH=/usr/local/src/azf_route_viz /data/miniforge3/envs/cazp/bin/jupytext --to ipynb --execute --output /tmp/route_visualizer_test.ipynb route_visualizer.py
@@ -66,6 +68,9 @@ PYTHONPATH=/usr/local/src/azf_route_viz \
 - [x] Replace notebook path variables with `ipyfilechooser` widgets (`InputPathSelector` / `display_input_selectors`)
 - [x] Auto-surface partial routes annotated as `PARTIALLY SOLVED` with orange non-stock leaf nodes
 - [x] Add global statistics tables & 2x2 matplotlib dashboard across all batch JSON files
-- [x] Write and run `tests/test_azf_route_utils.py` (12/12 passing)
+- [x] Add stock catalog usage & single-vendor full-route coverage statistics and 1x2 dashboard
+- [x] Refactor shared core into `azf_route_viz` package (`core.py`, `notebook.py`) with backward-compatible `azf_route_utils.py` facade
+- [x] Implement FastAPI web service (`azf_route_viz/api.py`, `service.py`, HTML/CSS/JS UI, and `azf-route-viz` CLI)
+- [x] Write and run `tests/test_azf_route_utils.py` and `tests/test_fastapi_service.py` (19/19 passing)
 - [x] Verify end-to-end Jupytext notebook execution
 - [x] Publish repository to `https://github.com/halx/azf_route_viz`

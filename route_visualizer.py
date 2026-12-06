@@ -23,7 +23,7 @@
 # 2. Load top `N` unique valid molecules (`SMILES_state != 0`), sorted by `Score` descending.
 # 3. Browse molecules in `mols2grid` and **tick a checkbox** — the synthesis route visualization refreshes **live** right below the grid, followed by precursor stock catalogs, reaction metadata, target summary, and stored routes.
 # 4. Optionally override with any manual SMILES, inspect the JSON schema, or export the active route diagram as PNG.
-# 5. Analyze global statistics across all AiZynthFinder batch JSON files (step histogram, unsolved vs partially solved vs fully solved breakdown, state score distribution, and needed iteration distribution).
+# 5. Analyze global statistics across all AiZynthFinder batch JSON files (step histogram, unsolved vs partially solved vs fully solved breakdown, state score distribution, needed iteration distribution, and stock catalog usage / single-vendor full-route coverage).
 
 # +
 from azf_route_utils import (
@@ -140,6 +140,9 @@ else:
 # - **Histogram of number of reaction steps** (stacked by resolution status)
 # - **Distribution of state scores** (stacked by resolution status)
 # - **Distribution of needed iteration steps** (`first_solution_iteration` for solved targets)
+# - **Stock catalog usage & single-vendor coverage** for solved and partially solved routes:
+#   how many times each stock contributed to a route, and highlighting which stock(s) cover
+#   **all building blocks** of a route from a single vendor.
 
 # +
 if azf_index is None:

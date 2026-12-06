@@ -21,15 +21,18 @@ from azf_route_utils import (
     collect_global_statistics,
     extract_precursors_table,
     extract_reactions_table,
+    extract_route_stock_usage,
     inspect_json_schema,
     load_top_molecules,
     plot_global_statistics,
+    plot_stock_statistics,
     render_route_image,
     resolve_selected_smiles,
     select_default_route_idx,
     select_mols2grid_columns,
     summarize_global_statistics,
     summarize_routes,
+    summarize_stock_statistics,
     summarize_target_record,
 )
 
@@ -652,6 +655,168 @@ def test_global_statistics_collection_summary_and_plotting(tmp_path: Path) -> No
     plt.close(fig_unsolved)
 
 
+def test_stock_statistics_collection_summary_and_plotting(tmp_path: Path) -> None:
+    import matplotlib.pyplot as plt
+
+    solved_tree = _sample_solved_tree()
+    partial_tree = _sample_partial_tree()
+    unsolved_tree = _sample_unsolved_tree()
+
+    # Direct extraction checks
+    usage_single = extract_route_stock_usage(
+        solved_tree,
+        stock_info={"CC(=O)Cl": ["Enamine_BB", "zinc"], "Nc1ccccc1": ["zinc"]},
+    )
+    assert usage_single["contributing"] == ("Enamine_BB", "zinc")
+    assert usage_single["all_building_blocks"] == ("zinc",)
+    assert usage_single["all_in_stock_building_blocks"] == ("zinc",)
+
+    usage_multi = extract_route_stock_usage(
+        solved_tree,
+        stock_info={"CC(=O)Cl": ["Enamine_BB"], "Nc1ccccc1": ["Wuxi"]},
+    )
+    assert usage_multi["contributing"] == ("Enamine_BB", "Wuxi")
+    assert usage_multi["all_building_blocks"] == ()
+
+    usage_partial = extract_route_stock_usage(
+        partial_tree,
+        stock_info={"CC(=O)Cl": ["Enamine_BB", "zinc"], "Nc1ccc(Br)cc1": []},
+    )
+    assert usage_partial["contributing"] == ("Enamine_BB", "zinc")
+    assert usage_partial["all_building_blocks"] == ()
+    assert usage_partial["all_in_stock_building_blocks"] == ("Enamine_BB", "zinc")
+
+    # Build multi-file dataset covering single-vendor, dual-full, multi-vendor, partial, and unsolved
+    rec_solved_zinc_only = {
+        "index": 0,
+        "target": "CC(=O)Nc1ccccc1",
+        "is_solved": True,
+        "top_score": 0.994,
+        "number_of_steps": 1,
+        "first_solution_iteration": 5,
+        "stock_info": {"CC(=O)Cl": ["Enamine_BB", "zinc"], "Nc1ccccc1": ["zinc"]},
+        "trees": [solved_tree],
+    }
+    rec_solved_both = {
+        "index": 1,
+        "target": "CC(=O)Nc1ccccc1_both",
+        "is_solved": True,
+        "top_score": 0.990,
+        "number_of_steps": 1,
+        "first_solution_iteration": 4,
+        "stock_info": {
+            "CC(=O)Cl": ["Enamine_BB", "zinc"],
+            "Nc1ccccc1": ["Enamine_BB", "zinc"],
+        },
+        "trees": [solved_tree],
+    }
+    rec_solved_multi = {
+        "index": 2,
+        "target": "CC(=O)Nc1ccccc1_multi",
+        "is_solved": True,
+        "top_score": 0.985,
+        "number_of_steps": 1,
+        "first_solution_iteration": 9,
+        "stock_info": {"CC(=O)Cl": ["Enamine_BB"], "Nc1ccccc1": ["Wuxi"]},
+        "trees": [solved_tree],
+    }
+    rec_partial_with_stock = {
+        "index": 0,
+        "target": "CC(=O)Nc1ccc(Br)cc1",
+        "is_solved": False,
+        "top_score": 0.5226,
+        "number_of_steps": 0,
+        "stock_info": {"CC(=O)Cl": ["Enamine_BB", "zinc"], "Nc1ccc(Br)cc1": []},
+        "trees": [unsolved_tree, partial_tree],
+    }
+    rec_partial_no_stock = {
+        "index": 1,
+        "target": "CC(=O)Nc1ccc(Br)cc1_nostock",
+        "is_solved": False,
+        "top_score": 0.0476,
+        "number_of_steps": 0,
+        "stock_info": {},
+        "trees": [partial_tree],
+    }
+    rec_unsolved = {
+        "index": 2,
+        "target": "CCO",
+        "is_solved": False,
+        "top_score": 0.0491,
+        "number_of_steps": 0,
+        "stock_info": {"CCO": []},
+        "trees": [unsolved_tree],
+    }
+
+    _write_azf_json(
+        tmp_path / "output-1.json.gz",
+        [rec_solved_zinc_only, rec_solved_both, rec_solved_multi],
+        gzipped=True,
+    )
+    _write_azf_json(
+        tmp_path / "output-2.json",
+        [rec_partial_with_stock, rec_partial_no_stock, rec_unsolved],
+        gzipped=False,
+    )
+
+    stats_df = collect_global_statistics(tmp_path)
+    assert len(stats_df) == 6
+    assert int(stats_df["is_single_vendor"].sum()) == 2
+
+    stock_usage_df, vendor_coverage_df = summarize_stock_statistics(stats_df)
+    assert list(stock_usage_df["Stock"]) == ["zinc", "Enamine_BB", "Wuxi"]
+
+    by_stock = stock_usage_df.set_index("Stock")
+    # zinc: contributed to 2 solved + 1 partial = 3; All BBs in 2 solved (1 exclusive)
+    assert int(by_stock.loc["zinc", "Contributed (Solved)"]) == 2
+    assert int(by_stock.loc["zinc", "All BBs (Solved)"]) == 2
+    assert int(by_stock.loc["zinc", "Exclusive All BBs (Solved)"]) == 1
+    assert int(by_stock.loc["zinc", "Contributed (Partial)"]) == 1
+    assert int(by_stock.loc["zinc", "All In-Stock BBs (Partial)"]) == 1
+    assert int(by_stock.loc["zinc", "Contributed (Solved + Partial)"]) == 3
+
+    # Enamine_BB: contributed to 3 solved + 1 partial = 4; All BBs in 1 solved (0 exclusive)
+    assert int(by_stock.loc["Enamine_BB", "Contributed (Solved)"]) == 3
+    assert int(by_stock.loc["Enamine_BB", "All BBs (Solved)"]) == 1
+    assert int(by_stock.loc["Enamine_BB", "Exclusive All BBs (Solved)"]) == 0
+    assert int(by_stock.loc["Enamine_BB", "Contributed (Partial)"]) == 1
+    assert int(by_stock.loc["Enamine_BB", "Contributed (Solved + Partial)"]) == 4
+
+    # Wuxi: contributed to 1 solved + 0 partial; All BBs in 0 solved
+    assert int(by_stock.loc["Wuxi", "Contributed (Solved)"]) == 1
+    assert int(by_stock.loc["Wuxi", "All BBs (Solved)"]) == 0
+    assert int(by_stock.loc["Wuxi", "Contributed (Partial)"]) == 0
+
+    # Vendor coverage breakdown
+    solved_cov = vendor_coverage_df[vendor_coverage_df["Route Group"] == "Solved"]
+    assert int(solved_cov.iloc[0]["Routes"]) == 2  # single vendor
+    assert int(solved_cov.iloc[1]["Routes"]) == 1  # multi-vendor
+
+    partial_cov = vendor_coverage_df[vendor_coverage_df["Route Group"] == "Partially solved"]
+    assert int(partial_cov.iloc[0]["Routes"]) == 1  # single vendor covers all in-stock BBs
+    assert int(partial_cov.iloc[1]["Routes"]) == 0  # multi-vendor in-stock
+    assert int(partial_cov.iloc[2]["Routes"]) == 1  # no in-stock BBs
+
+    # Plotting (full dataset, partial-only edge case, unsolved-only edge case)
+    fig = plot_stock_statistics(stats_df)
+    assert len(fig.axes) == 2
+    out_png = tmp_path / "stock_stats.png"
+    fig.savefig(out_png)
+    plt.close(fig)
+    assert out_png.is_file() and out_png.stat().st_size > 0
+
+    fig_partial_only = plot_stock_statistics(stats_df[stats_df["status"] != "solved"])
+    assert len(fig_partial_only.axes) == 2
+    plt.close(fig_partial_only)
+
+    unsolved_only = stats_df[stats_df["status"] == "unsolved"]
+    empty_usage, empty_cov = summarize_stock_statistics(unsolved_only)
+    assert empty_usage.empty and empty_cov.empty
+    fig_empty = plot_stock_statistics(unsolved_only)
+    assert len(fig_empty.axes) == 2
+    plt.close(fig_empty)
+
+
 def test_light_script_format_and_no_helper_defs() -> None:
     nb = jupytext.read(NOTEBOOK_PATH, fmt="py:light")
     code_cells = [c for c in nb.cells if c.cell_type == "code"]
@@ -708,24 +873,6 @@ def test_real_dataset_end_to_end() -> None:
     assert isinstance(img, Image.Image)
     assert img.width > 100 and img.height > 100
 
-    # Full-index lookup without step_hint (also checks an unsolved top-20 molecule)
-    unsolved_row = top20[top20["step"] == 175].iloc[0]
-    res_unsolved = idx.find(unsolved_row["SMILES"], step_hint=None)
-    assert res_unsolved is not None
-    assert res_unsolved.is_solved is False
-    assert extract_reactions_table(res_unsolved.trees[0]).empty
-
-    # Unsolved top-20 molecule with partial routes (step=237: tree 0 is 0-step, trees 1+ are partial)
-    partial_row = top20[top20["step"] == 237].iloc[0]
-    res_partial = idx.find(partial_row["SMILES"], step_hint=237)
-    assert res_partial is not None
-    assert res_partial.is_solved is False
-    default_partial_idx = select_default_route_idx(res_partial.trees)
-    assert default_partial_idx >= 1
-    assert classify_route_status(res_partial.trees[default_partial_idx]) == "partially solved"
-    partial_img = render_route_image(res_partial.trees[default_partial_idx])
-    assert isinstance(partial_img, Image.Image) and partial_img.width > 100
-
     # Global statistics across all real batch JSON files
     stats_df = collect_global_statistics(idx)
     assert len(stats_df) > 20000
@@ -733,3 +880,28 @@ def test_real_dataset_end_to_end() -> None:
     status_df, numeric_df = summarize_global_statistics(stats_df)
     assert int(status_df.loc[status_df["Status"] == "Total / All", "Targets"].iloc[0]) == len(stats_df)
     assert not numeric_df.empty
+
+    stock_usage_df, vendor_coverage_df = summarize_stock_statistics(stats_df)
+    assert not stock_usage_df.empty
+    assert not vendor_coverage_df.empty
+    assert (stock_usage_df["All BBs (Solved)"] > 0).any()
+    assert int(stats_df["is_single_vendor"].sum()) > 0
+
+    # Full-index lookup without step_hint on an unsolved (0-step) molecule
+    unsolved_smi = str(stats_df.loc[stats_df["status"] == "unsolved", "target"].iloc[0])
+    res_unsolved = idx.find(unsolved_smi, step_hint=None)
+    assert res_unsolved is not None
+    assert res_unsolved.is_solved is False
+    assert extract_reactions_table(res_unsolved.trees[0]).empty
+
+    # Partially solved molecule lookup + partial route auto-selection and rendering
+    partial_smi = str(
+        stats_df.loc[stats_df["status"] == "partially solved", "target"].iloc[0]
+    )
+    res_partial = idx.find(partial_smi, step_hint=None)
+    assert res_partial is not None
+    assert res_partial.is_solved is False
+    default_partial_idx = select_default_route_idx(res_partial.trees)
+    assert classify_route_status(res_partial.trees[default_partial_idx]) == "partially solved"
+    partial_img = render_route_image(res_partial.trees[default_partial_idx])
+    assert isinstance(partial_img, Image.Image) and partial_img.width > 100
