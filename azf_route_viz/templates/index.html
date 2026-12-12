@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>AiZynthFinder Route Visualizer</title>
-  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="/static/styles.css?v={{ asset_version }}" />
 </head>
 <body>
   <header class="app-header">
@@ -200,7 +200,7 @@
             <img id="global-stats-plot" alt="Global AiZynthFinder route statistics" />
           </div>
 
-          <div class="plot-card">
+          <div class="plot-card" id="resolution-plot-card">
             <h3>Molecule Route Resolution: Overall &amp; Per Batch (JSON File)</h3>
             <img id="resolution-stats-plot" alt="Overall and per-batch route resolution statistics" />
           </div>
@@ -263,6 +263,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js?v={{ asset_version }}"></script>
 </body>
 </html>

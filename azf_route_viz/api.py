@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import warnings
 from contextlib import asynccontextmanager
@@ -29,6 +30,16 @@ from azf_route_viz.service import (
 PACKAGE_DIR = Path(__file__).resolve().parent
 TEMPLATES_DIR = PACKAGE_DIR / "templates"
 STATIC_DIR = PACKAGE_DIR / "static"
+
+
+def _static_asset_version() -> str:
+    """Compute a short content hash of static assets for cache busting."""
+    digest = hashlib.sha256()
+    for filename in ("styles.css", "app.js"):
+        asset = STATIC_DIR / filename
+        if asset.is_file():
+            digest.update(asset.read_bytes())
+    return digest.hexdigest()[:12]
 
 
 class SessionCreateRequest(BaseModel):
@@ -122,7 +133,9 @@ def create_app(
                 "default_azf_dir": default_azf_dir,
                 "max_top_n": MAX_TOP_N,
                 "allowed_root": str(root_path) if root_path is not None else "",
+                "asset_version": _static_asset_version(),
             },
+            headers={"Cache-Control": "no-store"},
         )
 
     @application.get("/api/health")

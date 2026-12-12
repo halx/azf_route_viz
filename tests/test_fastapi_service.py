@@ -277,6 +277,7 @@ def test_ui_html_and_folded_tables(tmp_path: Path) -> None:
 
         resp = client.get("/")
         assert resp.status_code == 200
+        assert resp.headers.get("cache-control") == "no-store"
         html = resp.text
         # All <details> table tabs must be folded by default (no `open` attribute)
         details_tags = re.findall(r"<details\b[^>]*>", html)
@@ -285,6 +286,17 @@ def test_ui_html_and_folded_tables(tmp_path: Path) -> None:
             assert "open" not in tag.lower()
         assert 'id="resolution-stats-plot"' in html
         assert 'id="table-batch_summary"' in html
+
+        css_match = re.search(r"/static/styles\.css\?v=([0-9a-f]{12})", html)
+        js_match = re.search(r"/static/app\.js\?v=([0-9a-f]{12})", html)
+        assert css_match is not None
+        assert js_match is not None
+        assert client.get(css_match.group(0)).status_code == 200
+        js_resp = client.get(js_match.group(0))
+        assert js_resp.status_code == 200
+        assert "resolution-stats-plot" in js_resp.text
+        assert "resolution_url" in js_resp.text
+        assert "table-batch_summary" in js_resp.text
 
 
 def test_filesystem_browser_sibling_detection_and_root_confinement(tmp_path: Path) -> None:

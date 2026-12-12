@@ -479,8 +479,17 @@
       $("stats-summary-pill").textContent =
         `${data.total_targets.toLocaleString()} targets (${data.solved_targets.toLocaleString()} solved, ${data.partially_solved_targets.toLocaleString()} partial, ${data.unsolved_targets.toLocaleString()} unsolved)`;
 
-      $("global-stats-plot").src = data.plots.global_url;
-      $("resolution-stats-plot").src = data.plots.resolution_url;
+      const plots = data.plots || {};
+      if (plots.global_url) {
+        $("global-stats-plot").src = plots.global_url;
+      }
+
+      if (plots.resolution_url) {
+        $("resolution-stats-plot").src = plots.resolution_url;
+        show($("resolution-plot-card"));
+      } else {
+        hide($("resolution-plot-card"));
+      }
 
       if (data.stock_highlight_html) {
         $("stock-highlight-banner").innerHTML = data.stock_highlight_html;
@@ -489,8 +498,8 @@
         hide($("stock-highlight-banner"));
       }
 
-      if (data.plots.stock_url) {
-        $("stock-stats-plot").src = data.plots.stock_url;
+      if (plots.stock_url) {
+        $("stock-stats-plot").src = plots.stock_url;
         show($("stock-plot-card"));
       } else {
         hide($("stock-plot-card"));
