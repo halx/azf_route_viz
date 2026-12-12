@@ -39,6 +39,16 @@
       .replace(/'/g, "&#39;");
   }
 
+  function formatScoreValue(val) {
+    if (val === null || val === undefined) return "-";
+    if (typeof val === "boolean") return String(val);
+    if (typeof val === "number") {
+      return Number.isInteger(val) ? String(val) : val.toFixed(4);
+    }
+    if (typeof val === "object") return JSON.stringify(val);
+    return String(val);
+  }
+
   async function apiJson(url, options = {}) {
     const resp = await fetch(url, options);
     const data = await resp.json().catch(() => ({}));
@@ -367,6 +377,7 @@
         $("route-not-found").textContent =
           `No reaction trees stored for ${data.matched_target} (source: ${data.source_file}).`;
         show($("route-not-found"));
+        hide($("route-scores-bar"));
         populateRouteTables(data.tables || {});
         show($("route-content"));
         hide($("route-image").parentElement);
@@ -425,6 +436,20 @@
         ${singleVendorHtml}
       `;
 
+      const scoresEntries = Object.entries(active.scores || {});
+      if (scoresEntries.length > 0) {
+        $("route-scores-bar").innerHTML = scoresEntries
+          .map(
+            ([k, v]) =>
+              `<span class="score-chip"><span class="score-chip-key">${escapeHtml(k)}:</span> <strong>${escapeHtml(formatScoreValue(v))}</strong></span>`
+          )
+          .join("");
+        show($("route-scores-bar"));
+      } else {
+        $("route-scores-bar").innerHTML = "";
+        hide($("route-scores-bar"));
+      }
+
       $("route-image").src = active.image_url;
       populateRouteTables(data.tables || {});
       show($("route-content"));
@@ -437,6 +462,7 @@
 
   function populateRouteTables(tables) {
     const tableIds = [
+      "route_scores",
       "precursors",
       "reactions",
       "target_summary",

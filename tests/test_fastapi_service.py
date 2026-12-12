@@ -49,6 +49,7 @@ def _solved_tree() -> dict:
             "number of pre-cursors in stock": 2,
             "reaction class membership": 1.0,
             "stock availability": 0.85,
+            "average template occurrence": 42.5,
         },
         "metadata": {"created_at_iteration": 5, "is_solved": True},
         "children": [
@@ -281,9 +282,11 @@ def test_ui_html_and_folded_tables(tmp_path: Path) -> None:
         html = resp.text
         # All <details> table tabs must be folded by default (no `open` attribute)
         details_tags = re.findall(r"<details\b[^>]*>", html)
-        assert len(details_tags) == 10  # 5 route tables + 5 global stats tables
+        assert len(details_tags) == 11  # 6 route tables + 5 global stats tables
         for tag in details_tags:
             assert "open" not in tag.lower()
+        assert 'id="route-scores-bar"' in html
+        assert 'id="table-route_scores"' in html
         assert 'id="resolution-stats-plot"' in html
         assert 'id="table-batch_summary"' in html
 
@@ -294,6 +297,8 @@ def test_ui_html_and_folded_tables(tmp_path: Path) -> None:
         assert client.get(css_match.group(0)).status_code == 200
         js_resp = client.get(js_match.group(0))
         assert js_resp.status_code == 200
+        assert "route-scores-bar" in js_resp.text
+        assert "route_scores" in js_resp.text
         assert "resolution-stats-plot" in js_resp.text
         assert "resolution_url" in js_resp.text
         assert "table-batch_summary" in js_resp.text
@@ -379,15 +384,31 @@ def test_session_molecules_route_and_eager_stats_workflow(tmp_path: Path) -> Non
         assert r0["active_route"]["status"] == "solved"
         assert r0["active_route"]["is_single_vendor"] is True
         assert r0["active_route"]["stocks_all_building_blocks"] == ["zinc"]
+        assert r0["active_route"]["scores"]["state score"] == pytest.approx(0.994)
+        assert r0["active_route"]["scores"]["stock availability"] == pytest.approx(0.85)
+        assert r0["active_route"]["scores"]["reaction class membership"] == pytest.approx(1.0)
+        assert r0["active_route"]["scores"]["average template occurrence"] == pytest.approx(42.5)
         assert set(r0["tables"].keys()) == {
+            "route_scores",
             "precursors",
             "reactions",
             "target_summary",
             "stored_routes",
             "json_schema",
         }
+        assert len(r0["tables"]["route_scores"]["rows"]) == 7
         assert len(r0["tables"]["precursors"]["rows"]) == 2
         assert len(r0["tables"]["reactions"]["rows"]) == 1
+
+        # Route 1 on same target has its own distinct per-route scores
+        route0_alt = client.get(
+            f"/api/sessions/{sid}/route", params={"row_idx": 0, "route_idx": 1}
+        )
+        assert route0_alt.status_code == 200
+        r0_alt = route0_alt.json()
+        assert r0_alt["active_route"]["scores"]["state score"] == pytest.approx(0.0491)
+        assert "average template occurrence" not in r0_alt["active_route"]["scores"]
+        assert len(r0_alt["tables"]["route_scores"]["rows"]) == 6
 
         # Route PNG image endpoint (including download header)
         img_resp = client.get(

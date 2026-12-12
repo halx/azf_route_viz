@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import html
 import os
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -14,12 +15,15 @@ from azf_route_viz.core import (
     AiZynthOutputIndex,
     RouteLookupResult,
     _build_stock_highlight_html,
+    _format_score_value,
     classify_route_status,
     collect_global_statistics,
     count_json_files,
     detect_sibling_azf_dir,
     extract_precursors_table,
     extract_reactions_table,
+    extract_route_scores,
+    extract_route_scores_table,
     figure_to_png_bytes,
     plot_global_statistics,
     plot_resolution_statistics,
@@ -184,11 +188,24 @@ def display_route_viewer(
         score_str = f"{state_score:.4f}" if isinstance(state_score, (int, float)) else "-"
         avail_str = f"{stock_avail:.4f}" if isinstance(stock_avail, (int, float)) else "-"
 
+        all_scores = extract_route_scores(tree_dict)
+        scores_chips_html = ""
+        if all_scores:
+            chips = "".join(
+                f"<span style='display:inline-block;background:#f8fafc;border:1px solid #cbd5e1;"
+                f"border-radius:4px;padding:2px 7px;margin:2px 4px 2px 0;font-size:0.85em;'>"
+                f"<span style='color:#475569;'>{html.escape(k)}:</span> "
+                f"<strong>{html.escape(_format_score_value(v))}</strong></span>"
+                for k, v in all_scores.items()
+            )
+            scores_chips_html = f"<div style='margin:4px 0 8px 0;'>{chips}</div>"
+
         display(
             HTML(
                 f"<h4>Route #{idx} &mdash; {status_badge} "
                 f"(state score: {score_str}, stock availability: {avail_str}"
                 f"{stock_frac_str})</h4>"
+                f"{scores_chips_html}"
                 f"<p style='font-size:0.9em;color:#444;'>"
                 f"Border legend: "
                 f"<span style='color:{colors.get(True, 'green')};font-weight:600;'>"
@@ -202,6 +219,13 @@ def display_route_viewer(
             tree_dict, in_stock_colors=colors, show_all=show_all
         )
         display(img)
+
+        route_scores_df = extract_route_scores_table(tree_dict)
+        display(HTML("<h4>Route Scores</h4>"))
+        if route_scores_df.empty:
+            display(HTML("<p><em>No scores recorded for this route.</em></p>"))
+        else:
+            display(route_scores_df)
 
         display(HTML("<h4>Precursors &amp; Stock Availability</h4>"))
         display(extract_precursors_table(tree_dict, stock_info=stock_info))

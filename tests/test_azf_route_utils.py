@@ -21,6 +21,8 @@ from azf_route_utils import (
     collect_global_statistics,
     extract_precursors_table,
     extract_reactions_table,
+    extract_route_scores,
+    extract_route_scores_table,
     extract_route_stock_usage,
     inspect_json_schema,
     load_top_molecules,
@@ -388,6 +390,37 @@ def test_metadata_extractors_and_rendering(tmp_path: Path) -> None:
     img = render_route_image(res.trees[0])
     assert isinstance(img, Image.Image)
     assert img.width > 0 and img.height > 0
+
+
+def test_extract_route_scores_all_fields() -> None:
+    solved = _sample_solved_tree()
+    solved["scores"]["average template occurrence"] = 42.5
+    solved["scores"]["custom nested"] = {"a": 1, "b": 2}
+    unsolved = _sample_unsolved_tree()
+
+    s0 = extract_route_scores(solved)
+    assert s0["state score"] == pytest.approx(0.994)
+    assert s0["stock availability"] == pytest.approx(0.85)
+    assert s0["reaction class membership"] == pytest.approx(1.0)
+    assert s0["average template occurrence"] == pytest.approx(42.5)
+    assert s0["custom nested"] == {"a": 1, "b": 2}
+
+    df0 = extract_route_scores_table(solved)
+    assert list(df0.columns) == ["Score", "Value"]
+    by_name = dict(zip(df0["Score"], df0["Value"]))
+    assert by_name["average template occurrence"] == pytest.approx(42.5)
+    assert by_name["custom nested"] == "a: 1, b: 2"
+
+    # Distinct per-route scores across trees
+    s1 = extract_route_scores(unsolved)
+    assert s1["state score"] == pytest.approx(0.0491)
+    assert "average template occurrence" not in s1
+
+    # Missing / empty scores
+    assert extract_route_scores({}) == {}
+    empty_df = extract_route_scores_table({})
+    assert list(empty_df.columns) == ["Score", "Value"]
+    assert empty_df.empty
 
 
 def test_resolve_selected_smiles() -> None:

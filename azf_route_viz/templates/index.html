@@ -147,6 +147,7 @@
 
       <div id="route-content" class="hidden">
         <div id="route-meta-bar" class="route-meta-bar"></div>
+        <div id="route-scores-bar" class="route-scores-bar hidden"></div>
         <div class="border-legend">
           Border legend:
           <span class="legend-instock">In stock (green)</span> |
@@ -157,6 +158,10 @@
         </div>
 
         <div class="accordion-group">
+          <details class="fold-panel">
+            <summary>Route Scores <span class="badge-count" id="count-route_scores"></span></summary>
+            <div class="fold-body" id="table-route_scores"></div>
+          </details>
           <details class="fold-panel">
             <summary>Precursors &amp; Stock Availability <span class="badge-count" id="count-precursors"></span></summary>
             <div class="fold-body" id="table-precursors"></div>

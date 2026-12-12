@@ -459,6 +459,26 @@ def _format_dict_inline(mapping: Any) -> str:
     return ", ".join(f"{k}: {v}" for k, v in mapping.items())
 
 
+def _format_score_value(value: Any) -> str:
+    """Format a score scalar or nested value for concise UI/notebook display."""
+    if value is None:
+        return "-"
+    if isinstance(value, bool):
+        return str(value)
+    if isinstance(value, (int, np.integer)):
+        return str(int(value))
+    if isinstance(value, (float, np.floating)):
+        fval = float(value)
+        if math.isnan(fval) or math.isinf(fval):
+            return "-"
+        return f"{fval:.4f}"
+    if isinstance(value, dict):
+        return _format_dict_inline(value)
+    if isinstance(value, (list, tuple)):
+        return ", ".join(_format_score_value(v) for v in value)
+    return str(value)
+
+
 def _count_tree_reactions(tree_dict: dict[str, Any]) -> int:
     """Return the number of reaction nodes in ``tree_dict``."""
     scores = tree_dict.get("scores", {}) or {}
@@ -609,6 +629,26 @@ def summarize_routes(record: dict[str, Any]) -> pd.DataFrame:
         summary_rows.append(row)
 
     return pd.DataFrame(summary_rows)
+
+
+def extract_route_scores(tree_dict: dict[str, Any]) -> dict[str, Any]:
+    """Return all computed per-route ``scores`` entries as JSON-serializable scalars."""
+    raw_scores = tree_dict.get("scores") if isinstance(tree_dict, dict) else None
+    if not isinstance(raw_scores, dict) or not raw_scores:
+        return {}
+    return {str(k): _to_json_scalar(v) for k, v in raw_scores.items()}
+
+
+def extract_route_scores_table(tree_dict: dict[str, Any]) -> pd.DataFrame:
+    """Extract all computed ``scores`` for a single route into a ``Score``/``Value`` DataFrame."""
+    scores = extract_route_scores(tree_dict)
+    if not scores:
+        return pd.DataFrame(columns=["Score", "Value"])
+    rows: list[dict[str, Any]] = []
+    for k, v in scores.items():
+        display_val: Any = _format_dict_inline(v) if isinstance(v, dict) else v
+        rows.append({"Score": k, "Value": display_val})
+    return pd.DataFrame(rows, columns=["Score", "Value"])
 
 
 def extract_precursors_table(

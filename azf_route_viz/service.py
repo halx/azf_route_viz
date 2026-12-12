@@ -26,6 +26,8 @@ from azf_route_viz.core import (
     detect_sibling_azf_dir,
     extract_precursors_table,
     extract_reactions_table,
+    extract_route_scores,
+    extract_route_scores_table,
     extract_route_stock_usage,
     figure_to_png_bytes,
     inspect_json_schema,
@@ -632,6 +634,7 @@ class SessionStore:
                 "route_options": [],
                 "active_route": None,
                 "tables": {
+                    "route_scores": {"columns": [], "rows": []},
                     "precursors": {"columns": [], "rows": []},
                     "reactions": {"columns": [], "rows": []},
                     "target_summary": dataframe_to_table_payload(target_summary_df),
@@ -682,6 +685,8 @@ class SessionStore:
 
         tree_dict = trees[active_idx]
         scores = tree_dict.get("scores") or {}
+        route_scores = extract_route_scores(tree_dict)
+        route_scores_df = extract_route_scores_table(tree_dict)
         stock_info = result.record.get("stock_info") or {}
         stock_usage = extract_route_stock_usage(tree_dict, stock_info=stock_info)
         precursors_df = extract_precursors_table(tree_dict, stock_info=stock_info)
@@ -729,11 +734,13 @@ class SessionStore:
                 "stocks_contributing": list(stock_usage["contributing"]),
                 "stocks_all_building_blocks": list(stock_usage["all_building_blocks"]),
                 "is_single_vendor": bool(stock_usage["all_building_blocks"]),
+                "scores": route_scores,
                 "in_stock_color": DEFAULT_IN_STOCK_COLORS[True],
                 "not_in_stock_color": DEFAULT_IN_STOCK_COLORS[False],
                 "image_url": f"/api/sessions/{session.session_id}/route/image?{img_query}",
             },
             "tables": {
+                "route_scores": dataframe_to_table_payload(route_scores_df),
                 "precursors": dataframe_to_table_payload(precursors_df),
                 "reactions": dataframe_to_table_payload(rxn_df),
                 "target_summary": dataframe_to_table_payload(target_summary_df),
