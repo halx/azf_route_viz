@@ -32,11 +32,13 @@ from azf_route_viz.core import (
     load_top_molecules,
     pil_image_to_png_bytes,
     plot_global_statistics,
+    plot_resolution_statistics,
     plot_stock_statistics,
     render_molecule_svg,
     render_route_image,
     select_default_route_idx,
     select_mols2grid_columns,
+    summarize_batch_statistics,
     summarize_global_statistics,
     summarize_routes,
     summarize_stock_statistics,
@@ -217,12 +219,14 @@ class StatsBundle:
     stats_df: pd.DataFrame
     status_summary: dict[str, Any]
     numeric_summary: dict[str, Any]
+    batch_summary: dict[str, Any]
     stock_usage: dict[str, Any]
     vendor_coverage: dict[str, Any]
     stock_highlight_html: str
     top_all_bbs_solved: int
     stock_highlight_columns: list[str]
     global_plot_png: bytes
+    resolution_plot_png: bytes
     stock_plot_png: Optional[bytes]
     total_targets: int
     solved_targets: int
@@ -261,9 +265,11 @@ def _compute_stats_bundle(azf_index: AiZynthOutputIndex) -> StatsBundle:
         ) from exc
 
     status_df, numeric_df = summarize_global_statistics(stats_df)
+    batch_df = summarize_batch_statistics(stats_df)
     stock_usage_df, vendor_coverage_df = summarize_stock_statistics(stats_df)
 
     global_plot_png = figure_to_png_bytes(plot_global_statistics(stats_df))
+    resolution_plot_png = figure_to_png_bytes(plot_resolution_statistics(stats_df))
     stock_plot_png: Optional[bytes] = None
     highlight_html = ""
     top_all_bbs = 0
@@ -287,12 +293,14 @@ def _compute_stats_bundle(azf_index: AiZynthOutputIndex) -> StatsBundle:
         stats_df=stats_df,
         status_summary=dataframe_to_table_payload(status_df),
         numeric_summary=dataframe_to_table_payload(numeric_df),
+        batch_summary=dataframe_to_table_payload(batch_df),
         stock_usage=dataframe_to_table_payload(stock_usage_df),
         vendor_coverage=dataframe_to_table_payload(vendor_coverage_df),
         stock_highlight_html=highlight_html,
         top_all_bbs_solved=top_all_bbs,
         stock_highlight_columns=highlight_cols,
         global_plot_png=global_plot_png,
+        resolution_plot_png=resolution_plot_png,
         stock_plot_png=stock_plot_png,
         total_targets=n_total,
         solved_targets=n_solved,
@@ -816,6 +824,7 @@ class SessionStore:
             "stock_highlight_columns": bundle.stock_highlight_columns,
             "plots": {
                 "global_url": f"/api/sessions/{session.session_id}/stats/plot/global",
+                "resolution_url": f"/api/sessions/{session.session_id}/stats/plot/resolution",
                 "stock_url": (
                     f"/api/sessions/{session.session_id}/stats/plot/stock"
                     if bundle.stock_plot_png is not None
@@ -825,6 +834,7 @@ class SessionStore:
             "tables": {
                 "status_summary": bundle.status_summary,
                 "numeric_summary": bundle.numeric_summary,
+                "batch_summary": bundle.batch_summary,
                 "stock_usage": bundle.stock_usage,
                 "vendor_coverage": bundle.vendor_coverage,
             },
@@ -835,6 +845,8 @@ class SessionStore:
         bundle = self._await_stats(session)
         if kind == "global":
             return bundle.global_plot_png
+        if kind == "resolution":
+            return bundle.resolution_plot_png
         if kind == "stock":
             if bundle.stock_plot_png is None:
                 raise ServiceError(
@@ -846,7 +858,7 @@ class SessionStore:
         raise ServiceError(
             404,
             "invalid_plot_kind",
-            f"Unknown plot kind {kind!r}; expected 'global' or 'stock'.",
+            f"Unknown plot kind {kind!r}; expected 'global', 'resolution', or 'stock'.",
         )
 
 

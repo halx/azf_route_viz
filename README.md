@@ -15,7 +15,8 @@ Interactive Jupyter notebook (in [Jupytext](https://jupytext.readthedocs.io/) `p
   - Per-step reaction template metadata (`classification`, `policy_name`, `policy_probability`, rank, `library_occurence`, template SMARTS)
   - Target-level search metrics (`Route Status`, `is_solved`, `top_score`, search/solution timing, MCTS node/route counts, policy counts, profiling) and a comparison table of all stored routes (`status`, `state_score`, `stock_availability`, step/precursor counts)
 - **Global Batch Statistics**: Scans all AiZynthFinder batch JSON files to report summary tables and visualization dashboards covering:
-  - Unsolved vs Partially Solved vs Fully Solved counts and percentages (targets and stored routes)
+  - Unsolved vs Partially Solved vs Fully Solved counts and percentages (overall relative to all molecules, per batch / per JSON file, and stored routes)
+  - Overall & per-batch (per JSON file) molecule route resolution charts (`No route`, `Partial route`, `Full route` shares and counts)
   - Histogram of number of reaction steps (stacked by resolution status)
   - Distribution of state scores (stacked by resolution status)
   - Distribution of needed iteration steps to first solution (`first_solution_iteration`, solved targets)
@@ -24,7 +25,7 @@ Interactive Jupyter notebook (in [Jupytext](https://jupytext.readthedocs.io/) `p
   - Interactive local path selection & browser modal (auto-detects sibling `reinvent-aizynthfinder-outputs/`) and configurable `Top N` (`1..1000`, default `50`)
   - Single-select `mols2grid`-style molecule card grid with RDKit 2D SVGs, search, sorting, pagination, and optional manual SMILES lookup
   - Live route diagram viewer with route selector, PNG download, and **folded-by-default** `<details>` tables (`Precursors & Stock Availability`, `Reaction Steps Metadata`, `Target & Search Summary`, `Stored Routes`, `JSON Schema`)
-  - **Eager Global & Stock Statistics**: Automatically computed in the background as soon as a dataset loads, displaying the summary charts immediately and placing the 4 summary tables in **folded-by-default** `<details>` panels
+  - **Eager Global & Stock Statistics**: Automatically computed in the background as soon as a dataset loads, displaying the summary charts immediately and placing the 5 summary tables in **folded-by-default** `<details>` panels
 - **Clean Shared Architecture**: Shared domain logic lives in `azf_route_viz/core.py`, Jupyter widgets in `azf_route_viz/notebook.py` (re-exported by `azf_route_utils.py`), FastAPI endpoints in `azf_route_viz/api.py` + `service.py`, keeping `route_visualizer.py` concise in Jupytext `py:light` format.
 
 ## Repository Layout
@@ -60,11 +61,10 @@ cd azf_route_viz
 pip install -e .
 ```
 
-To include FastAPI web service dependencies or test dependencies (`pytest`):
+This installs both the Jupyter notebook and FastAPI web service dependencies (`fastapi`, `uvicorn`). To also install test dependencies (`pytest`, `httpx`):
 
 ```bash
-pip install -e ".[web]"
-pip install -e ".[web,dev]"
+pip install -e ".[dev]"
 ```
 
 If you already have an existing AiZynthFinder conda environment (such as `cazp`), install in editable mode without upgrading existing packages if desired:
@@ -98,7 +98,7 @@ Main REST endpoints:
 - `POST /api/sessions` — load CSV (`top_n` in `1..1000`), build `AiZynthOutputIndex`, and start background statistics computation
 - `GET /api/sessions/{id}/molecules` — paginated molecule cards with inline RDKit SVGs, search, and sorting
 - `GET /api/sessions/{id}/route` & `/route/image` — route metadata, folded table payloads, and PNG diagram
-- `GET /api/sessions/{id}/stats` & `/stats/plot/{global|stock}` — global/stock summary tables and PNG charts
+- `GET /api/sessions/{id}/stats` & `/stats/plot/{global|resolution|stock}` — global, per-batch resolution, and stock summary tables and PNG charts
 
 ### Option B: Jupyter Notebook (`route_visualizer.py`)
 

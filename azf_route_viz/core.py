@@ -36,6 +36,11 @@ STATUS_COLORS: dict[str, str] = {
     "partially solved": "#d97706",
     "unsolved": "#b91c1c",
 }
+RESOLUTION_LABELS: dict[str, str] = {
+    "solved": "Full route",
+    "partially solved": "Partial route",
+    "unsolved": "No route",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -239,11 +244,21 @@ def _open_json_file(path: Path) -> dict[str, Any]:
         return json.load(fh)
 
 
-def _natural_sort_key(path: Path) -> list[Any]:
+def _natural_sort_key(path: Path | str) -> list[Any]:
+    name = path.name if isinstance(path, Path) else str(path)
     return [
         int(tok) if tok.isdigit() else tok.lower()
-        for tok in re.split(r"(\d+)", path.name)
+        for tok in re.split(r"(\d+)", name)
     ]
+
+
+def _batch_display_label(source_file: str) -> str:
+    """Strip trailing ``.json.gz`` or ``.json`` from a batch filename for axis labels."""
+    if source_file.endswith(".json.gz"):
+        return source_file[: -len(".json.gz")]
+    if source_file.endswith(".json"):
+        return source_file[: -len(".json")]
+    return source_file
 
 
 def inspect_json_schema(file_path: str | Path) -> pd.DataFrame:
@@ -991,6 +1006,37 @@ def summarize_global_statistics(
     return status_summary_df, numeric_summary_df
 
 
+def summarize_batch_statistics(stats_df: pd.DataFrame) -> pd.DataFrame:
+    """Summarize per-batch (per JSON file) molecule resolution counts and shares."""
+    if stats_df.empty or not {"source_file", "status"}.issubset(stats_df.columns):
+        return pd.DataFrame()
+
+    batch_names = sorted(
+        stats_df["source_file"].dropna().astype(str).unique(),
+        key=_natural_sort_key,
+    )
+    rows: list[dict[str, Any]] = []
+    for batch_name in batch_names:
+        sub = stats_df[stats_df["source_file"].astype(str) == batch_name]
+        n_tot = int(len(sub))
+        n_full = int((sub["status"] == "solved").sum())
+        n_partial = int((sub["status"] == "partially solved").sum())
+        n_none = int((sub["status"] == "unsolved").sum())
+        rows.append(
+            {
+                "Batch File": batch_name,
+                "Total Molecules": n_tot,
+                "Full Route": n_full,
+                "Full Route (%)": round(100.0 * n_full / n_tot, 2) if n_tot else 0.0,
+                "Partial Route": n_partial,
+                "Partial Route (%)": round(100.0 * n_partial / n_tot, 2) if n_tot else 0.0,
+                "No Route": n_none,
+                "No Route (%)": round(100.0 * n_none / n_tot, 2) if n_tot else 0.0,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
 def plot_global_statistics(
     stats_df: pd.DataFrame,
     figsize: tuple[float, float] = (14, 10),
@@ -1173,6 +1219,255 @@ def plot_global_statistics(
         ax_iter.grid(axis="y", linestyle="--", alpha=0.35)
 
     fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.96))
+    return fig
+
+
+def plot_resolution_statistics(
+    stats_df: pd.DataFrame,
+    figsize: tuple[float, float] = (14, 10.5),
+) -> Any:
+    """Create a 3-panel Figure showing overall and per-batch molecule route resolution.
+
+    Panel 1 shows the overall proportion of molecules with a full route, partial
+    route, or no route relative to all molecules. Panels 2a and 2b show the same
+    breakdown per batch (per JSON file) as percentages and molecule counts.
+    Uses ``Figure`` + ``FigureCanvasAgg`` directly for thread-safe headless rendering.
+    """
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+    from matplotlib.ticker import FuncFormatter
+
+    fig = Figure(figsize=figsize)
+    FigureCanvasAgg(fig)
+    axes = fig.subplots(3, 1, gridspec_kw={"height_ratios": [0.95, 1.85, 1.85]})
+
+    batch_df = summarize_batch_statistics(stats_df)
+    if stats_df.empty or batch_df.empty:
+        for ax in axes.flat:
+            ax.text(0.5, 0.5, "No records available", ha="center", va="center")
+            ax.set_axis_off()
+        fig.tight_layout()
+        return fig
+
+    total_n = int(len(stats_df))
+    n_batches = int(len(batch_df))
+    fig.suptitle(
+        f"Molecule Route Resolution: Overall & Per Batch ({total_n:,} molecules across "
+        f"{n_batches:,} JSON file{'s' if n_batches != 1 else ''})",
+        fontsize=13.5,
+        fontweight="bold",
+        y=0.985,
+    )
+
+    # Panel 1: Overall Route Resolution Relative to All Molecules
+    ax_overall = axes[0]
+    left = 0.0
+    for status in STATUS_ORDER:
+        cnt = int((stats_df["status"] == status).sum())
+        pct = 100.0 * cnt / total_n if total_n else 0.0
+        legend_lbl = f"{RESOLUTION_LABELS[status]}: {cnt:,} / {total_n:,} ({pct:.1f}%)"
+        ax_overall.barh(
+            [0.14],
+            [pct],
+            left=[left],
+            height=0.46,
+            color=STATUS_COLORS[status],
+            edgecolor="white",
+            linewidth=1.2,
+            label=legend_lbl,
+        )
+        if pct >= 12.0:
+            ax_overall.text(
+                left + pct / 2.0,
+                0.14,
+                f"{pct:.1f}%\n({cnt:,})",
+                ha="center",
+                va="center",
+                color="white",
+                fontsize=9.5,
+                fontweight="bold",
+            )
+        elif pct >= 7.0:
+            ax_overall.text(
+                left + pct / 2.0,
+                0.14,
+                f"{pct:.1f}%",
+                ha="center",
+                va="center",
+                color="white",
+                fontsize=9.0,
+                fontweight="bold",
+            )
+        left += pct
+
+    ax_overall.set_xlim(0.0, 100.0)
+    ax_overall.set_ylim(-0.68, 0.50)
+    ax_overall.set_yticks([])
+    ax_overall.set_xticks([0, 20, 40, 60, 80, 100])
+    ax_overall.xaxis.set_major_formatter(FuncFormatter(lambda v, _pos: f"{int(v)}%"))
+    ax_overall.set_xlabel("Share of all molecules (%)")
+    ax_overall.set_title("1. Overall Route Resolution Relative to All Molecules")
+    ax_overall.grid(axis="x", linestyle="--", alpha=0.3)
+    ax_overall.legend(
+        loc="lower center",
+        ncol=3,
+        frameon=False,
+        fontsize=9,
+    )
+
+    # Shared setup for Panel 2a & Panel 2b
+    x = np.arange(n_batches)
+    batch_labels = [_batch_display_label(b) for b in batch_df["Batch File"]]
+    if n_batches <= 3:
+        bar_width = 0.45
+        edge_color = "white"
+        line_width = 0.6
+    elif n_batches <= 30:
+        bar_width = 0.76
+        edge_color = "white"
+        line_width = 0.6
+    else:
+        bar_width = 1.0
+        edge_color = "none"
+        line_width = 0.0
+
+    def _configure_batch_xaxis(ax: Any, show_xlabel: bool) -> None:
+        if n_batches > 30:
+            ax.set_xlim(-0.5, n_batches - 0.5)
+            tick_indices = sorted(
+                {int(round(v)) for v in np.linspace(0, n_batches - 1, min(16, n_batches))}
+            )
+            ax.set_xticks(tick_indices)
+            ax.set_xticklabels(
+                [batch_labels[i] for i in tick_indices],
+                rotation=30,
+                ha="right",
+                fontsize=8.5,
+            )
+        else:
+            rotate = n_batches > 8 or any(len(lbl) > 10 for lbl in batch_labels)
+            ax.set_xticks(x)
+            ax.set_xticklabels(
+                batch_labels,
+                rotation=35 if rotate else 0,
+                ha="right" if rotate else "center",
+                fontsize=8.5 if n_batches > 12 else 9,
+            )
+        if show_xlabel:
+            ax.set_xlabel("Batch (JSON file)")
+
+    pct_col_map = {
+        "solved": "Full Route (%)",
+        "partially solved": "Partial Route (%)",
+        "unsolved": "No Route (%)",
+    }
+    cnt_col_map = {
+        "solved": "Full Route",
+        "partially solved": "Partial Route",
+        "unsolved": "No Route",
+    }
+    totals = batch_df["Total Molecules"].to_numpy(dtype=int)
+
+    # Panel 2a: Per-Batch Share of Molecules (%)
+    ax_pct = axes[1]
+    bottom_pct = np.zeros(n_batches, dtype=float)
+    for status in STATUS_ORDER:
+        vals = batch_df[pct_col_map[status]].to_numpy(dtype=float)
+        ax_pct.bar(
+            x,
+            vals,
+            bottom=bottom_pct,
+            width=bar_width,
+            color=STATUS_COLORS[status],
+            edgecolor=edge_color,
+            linewidth=line_width,
+            label=RESOLUTION_LABELS[status],
+        )
+        if n_batches <= 20:
+            for xi, btm, val in zip(x, bottom_pct, vals):
+                if val >= 12.0:
+                    ax_pct.text(
+                        xi,
+                        btm + val / 2.0,
+                        f"{val:.0f}%",
+                        ha="center",
+                        va="center",
+                        color="white",
+                        fontsize=8,
+                        fontweight="bold",
+                    )
+        bottom_pct += vals
+
+    if n_batches <= 20:
+        ax_pct.set_ylim(0.0, 113.0)
+        for xi, tot in zip(x, totals):
+            ax_pct.text(
+                xi,
+                101.5,
+                f"n={tot:,}",
+                ha="center",
+                va="bottom",
+                fontsize=8,
+                color="#334155",
+            )
+    elif n_batches > 30:
+        ax_pct.set_ylim(0.0, 100.0)
+    else:
+        ax_pct.set_ylim(0.0, 102.0)
+
+    ax_pct.set_yticks([0, 20, 40, 60, 80, 100])
+    ax_pct.yaxis.set_major_formatter(FuncFormatter(lambda v, _pos: f"{int(v)}%"))
+    ax_pct.set_ylabel("Share of batch molecules (%)")
+    ax_pct.set_title("2a. Per-Batch Route Resolution — Share of Molecules per JSON File (%)")
+    ax_pct.grid(axis="y", linestyle="--", alpha=0.3)
+    ax_pct.legend(
+        ncol=3,
+        loc="upper right",
+        bbox_to_anchor=(1.0, 1.16),
+        frameon=False,
+        fontsize=9,
+    )
+    _configure_batch_xaxis(ax_pct, show_xlabel=False)
+
+    # Panel 2b: Per-Batch Molecule Counts
+    ax_cnt = axes[2]
+    bottom_cnt = np.zeros(n_batches, dtype=float)
+    for status in STATUS_ORDER:
+        vals = batch_df[cnt_col_map[status]].to_numpy(dtype=float)
+        ax_cnt.bar(
+            x,
+            vals,
+            bottom=bottom_cnt,
+            width=bar_width,
+            color=STATUS_COLORS[status],
+            edgecolor=edge_color,
+            linewidth=line_width,
+            label=RESOLUTION_LABELS[status],
+        )
+        bottom_cnt += vals
+
+    max_tot = int(totals.max()) if len(totals) > 0 else 0
+    if n_batches <= 20:
+        ax_cnt.set_ylim(0.0, max_tot * 1.18 if max_tot > 0 else 1.0)
+        for xi, tot in zip(x, totals):
+            ax_cnt.text(
+                xi,
+                tot,
+                f"{tot:,}",
+                ha="center",
+                va="bottom",
+                fontsize=8,
+                color="#334155",
+            )
+    else:
+        ax_cnt.set_ylim(0.0, max_tot * 1.10 if max_tot > 0 else 1.0)
+
+    ax_cnt.set_ylabel("Number of molecules")
+    ax_cnt.set_title("2b. Per-Batch Route Resolution — Molecule Counts per JSON File")
+    ax_cnt.grid(axis="y", linestyle="--", alpha=0.35)
+    _configure_batch_xaxis(ax_cnt, show_xlabel=True)
+
+    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.955), h_pad=2.0)
     return fig
 
 

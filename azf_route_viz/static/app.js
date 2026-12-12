@@ -480,6 +480,7 @@
         `${data.total_targets.toLocaleString()} targets (${data.solved_targets.toLocaleString()} solved, ${data.partially_solved_targets.toLocaleString()} partial, ${data.unsolved_targets.toLocaleString()} unsolved)`;
 
       $("global-stats-plot").src = data.plots.global_url;
+      $("resolution-stats-plot").src = data.plots.resolution_url;
 
       if (data.stock_highlight_html) {
         $("stock-highlight-banner").innerHTML = data.stock_highlight_html;
@@ -498,6 +499,7 @@
       const tables = data.tables || {};
       renderDataTable($("table-status_summary"), tables.status_summary);
       renderDataTable($("table-numeric_summary"), tables.numeric_summary);
+      renderDataTable($("table-batch_summary"), tables.batch_summary);
       renderDataTable($("table-stock_usage"), tables.stock_usage, {
         highlightColumns: data.stock_highlight_columns || [],
         topHighlightVal: data.top_all_bbs_solved || 0,

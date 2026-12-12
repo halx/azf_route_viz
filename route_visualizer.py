@@ -23,7 +23,7 @@
 # 2. Load top `N` unique valid molecules (`SMILES_state != 0`), sorted by `Score` descending.
 # 3. Browse molecules in `mols2grid` and **tick a checkbox** — the synthesis route visualization refreshes **live** right below the grid, followed by precursor stock catalogs, reaction metadata, target summary, and stored routes.
 # 4. Optionally override with any manual SMILES, inspect the JSON schema, or export the active route diagram as PNG.
-# 5. Analyze global statistics across all AiZynthFinder batch JSON files (step histogram, unsolved vs partially solved vs fully solved breakdown, state score distribution, needed iteration distribution, and stock catalog usage / single-vendor full-route coverage).
+# 5. Analyze global statistics across all AiZynthFinder batch JSON files (overall and per-batch no/partial/full route resolution, step histogram, state score distribution, needed iteration distribution, and stock catalog usage / single-vendor full-route coverage).
 
 # +
 from azf_route_utils import (
@@ -136,7 +136,8 @@ else:
 # ## 5. Global Statistics Across All AiZynthFinder JSON Files
 #
 # Scans all batch JSON files in the selected AiZynthFinder output directory and summarizes:
-# - **Unsolved vs Partially Solved vs Fully Solved** counts and percentages (targets and stored routes)
+# - **Unsolved vs Partially Solved vs Fully Solved** counts and percentages (overall relative to all molecules, per batch / per JSON file, and stored routes)
+# - **Overall & Per-Batch Route Resolution graphs** (no route vs partial route vs full route relative to all molecules and per JSON file)
 # - **Histogram of number of reaction steps** (stacked by resolution status)
 # - **Distribution of state scores** (stacked by resolution status)
 # - **Distribution of needed iteration steps** (`first_solution_iteration` for solved targets)

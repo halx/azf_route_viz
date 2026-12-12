@@ -22,10 +22,12 @@ from azf_route_viz.core import (
     extract_reactions_table,
     figure_to_png_bytes,
     plot_global_statistics,
+    plot_resolution_statistics,
     plot_stock_statistics,
     render_route_image,
     select_default_route_idx,
     select_mols2grid_columns,
+    summarize_batch_statistics,
     summarize_global_statistics,
     summarize_routes,
     summarize_stock_statistics,
@@ -764,6 +766,7 @@ def _style_stock_usage_table(stock_usage_df: pd.DataFrame) -> Any:
 def display_global_statistics(
     source: str | Path | AiZynthOutputIndex | pd.DataFrame,
     figsize: tuple[float, float] = (14, 10),
+    resolution_figsize: tuple[float, float] = (14, 10.5),
     stock_figsize: tuple[float, float] = (14, 5.5),
 ) -> pd.DataFrame:
     """Collect and display global AiZynthFinder summary tables, stock usage, and plots."""
@@ -789,6 +792,16 @@ def display_global_statistics(
     fig = plot_global_statistics(stats_df, figsize=figsize)
     display(IPyImage(data=figure_to_png_bytes(fig)))
     del fig
+
+    display(HTML("<h3>Route Resolution Ratios (Overall &amp; Per Batch / JSON File)</h3>"))
+    res_fig = plot_resolution_statistics(stats_df, figsize=resolution_figsize)
+    display(IPyImage(data=figure_to_png_bytes(res_fig)))
+    del res_fig
+
+    batch_df = summarize_batch_statistics(stats_df)
+    if not batch_df.empty:
+        display(HTML("<h4>Per-Batch Route Resolution Summary (Per JSON File)</h4>"))
+        display(batch_df)
 
     stock_usage_df, vendor_coverage_df = summarize_stock_statistics(stats_df)
     display(HTML("<h3>Stock Usage &amp; Single-Vendor Coverage (Solved &amp; Partially Solved Routes)</h3>"))

@@ -280,9 +280,11 @@ def test_ui_html_and_folded_tables(tmp_path: Path) -> None:
         html = resp.text
         # All <details> table tabs must be folded by default (no `open` attribute)
         details_tags = re.findall(r"<details\b[^>]*>", html)
-        assert len(details_tags) == 9  # 5 route tables + 4 global stats tables
+        assert len(details_tags) == 10  # 5 route tables + 5 global stats tables
         for tag in details_tags:
             assert "open" not in tag.lower()
+        assert 'id="resolution-stats-plot"' in html
+        assert 'id="table-batch_summary"' in html
 
 
 def test_filesystem_browser_sibling_detection_and_root_confinement(tmp_path: Path) -> None:
@@ -417,16 +419,32 @@ def test_session_molecules_route_and_eager_stats_workflow(tmp_path: Path) -> Non
         assert set(stats["tables"].keys()) == {
             "status_summary",
             "numeric_summary",
+            "batch_summary",
             "stock_usage",
             "vendor_coverage",
         }
         assert len(stats["tables"]["stock_usage"]["rows"]) >= 1
+        batch_rows = stats["tables"]["batch_summary"]["rows"]
+        assert len(batch_rows) == 2
+        assert batch_rows[0]["Batch File"] == "output-1.json.gz"
+        assert batch_rows[0]["Full Route"] == 1
+        assert batch_rows[0]["Full Route (%)"] == 100.0
+        assert batch_rows[1]["Batch File"] == "output-2.json"
+        assert batch_rows[1]["Partial Route"] == 1
+        assert batch_rows[1]["No Route"] == 1
+        assert batch_rows[1]["Partial Route (%)"] == 50.0
+        assert batch_rows[1]["No Route (%)"] == 50.0
 
-        # Both statistics PNG plot endpoints
+        # Statistics PNG plot endpoints
         g_plot = client.get(stats["plots"]["global_url"])
         assert g_plot.status_code == 200
         assert g_plot.headers["content-type"] == "image/png"
         assert g_plot.content[:8] == b"\x89PNG\r\n\x1a\n"
+
+        r_plot = client.get(stats["plots"]["resolution_url"])
+        assert r_plot.status_code == 200
+        assert r_plot.headers["content-type"] == "image/png"
+        assert r_plot.content[:8] == b"\x89PNG\r\n\x1a\n"
 
         s_plot = client.get(stats["plots"]["stock_url"])
         assert s_plot.status_code == 200
@@ -588,6 +606,7 @@ def test_stats_with_zero_solved_and_no_stock_data(tmp_path: Path) -> None:
         assert stats["solved_targets"] == 0
         assert stats["plots"]["stock_url"] is None
         assert client.get(stats["plots"]["global_url"]).status_code == 200
+        assert client.get(stats["plots"]["resolution_url"]).status_code == 200
         assert client.get(f"/api/sessions/{sid}/stats/plot/stock").status_code == 404
 
 
@@ -621,3 +640,7 @@ def test_fastapi_real_dataset_smoke() -> None:
         assert stats.status_code == 200
         assert stats.json()["total_targets"] > 20000
         assert stats.json()["plots"]["stock_url"] is not None
+        assert stats.json()["plots"]["resolution_url"] is not None
+        res_plot = client.get(stats.json()["plots"]["resolution_url"])
+        assert res_plot.status_code == 200
+        assert res_plot.content[:8] == b"\x89PNG\r\n\x1a\n"

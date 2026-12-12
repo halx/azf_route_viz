@@ -25,11 +25,13 @@ from azf_route_utils import (
     inspect_json_schema,
     load_top_molecules,
     plot_global_statistics,
+    plot_resolution_statistics,
     plot_stock_statistics,
     render_route_image,
     resolve_selected_smiles,
     select_default_route_idx,
     select_mols2grid_columns,
+    summarize_batch_statistics,
     summarize_global_statistics,
     summarize_routes,
     summarize_stock_statistics,
@@ -815,6 +817,107 @@ def test_stock_statistics_collection_summary_and_plotting(tmp_path: Path) -> Non
     fig_empty = plot_stock_statistics(unsolved_only)
     assert len(fig_empty.axes) == 2
     plt.close(fig_empty)
+
+
+def test_batch_resolution_statistics_summary_and_plotting(tmp_path: Path) -> None:
+    import matplotlib.pyplot as plt
+
+    rec_solved = {
+        "index": 0,
+        "target": "CC(=O)Nc1ccccc1",
+        "is_solved": True,
+        "top_score": 0.994,
+        "number_of_steps": 1,
+        "trees": [_sample_solved_tree()],
+    }
+    rec_partial = {
+        "index": 0,
+        "target": "CC(=O)Nc1ccc(Br)cc1",
+        "is_solved": False,
+        "top_score": 0.0491,
+        "number_of_steps": 0,
+        "trees": [_sample_unsolved_tree(), _sample_partial_tree()],
+    }
+    rec_unsolved = {
+        "index": 1,
+        "target": "CCO",
+        "is_solved": False,
+        "top_score": 0.0491,
+        "number_of_steps": 0,
+        "trees": [_sample_unsolved_tree()],
+    }
+
+    # Include output-10.json.gz to verify natural sort ordering (1, 2, 10)
+    _write_azf_json(tmp_path / "output-10.json.gz", [rec_unsolved], gzipped=True)
+    _write_azf_json(tmp_path / "output-2.json", [rec_partial, rec_unsolved], gzipped=False)
+    _write_azf_json(tmp_path / "output-1.json.gz", [rec_solved, rec_partial], gzipped=True)
+
+    stats_df = collect_global_statistics(tmp_path)
+    batch_df = summarize_batch_statistics(stats_df)
+    assert list(batch_df["Batch File"]) == [
+        "output-1.json.gz",
+        "output-2.json",
+        "output-10.json.gz",
+    ]
+    assert int(batch_df["Total Molecules"].sum()) == len(stats_df) == 5
+    assert int(batch_df["Full Route"].sum()) == 1
+    assert int(batch_df["Partial Route"].sum()) == 2
+    assert int(batch_df["No Route"].sum()) == 2
+
+    row1 = batch_df.iloc[0]
+    assert row1["Total Molecules"] == 2
+    assert row1["Full Route"] == 1
+    assert row1["Full Route (%)"] == 50.0
+    assert row1["Partial Route"] == 1
+    assert row1["Partial Route (%)"] == 50.0
+    assert row1["No Route"] == 0
+    assert row1["No Route (%)"] == 0.0
+
+    row2 = batch_df.iloc[1]
+    assert row2["Total Molecules"] == 2
+    assert row2["Full Route"] == 0
+    assert row2["Partial Route"] == 1
+    assert row2["Partial Route (%)"] == 50.0
+    assert row2["No Route"] == 1
+    assert row2["No Route (%)"] == 50.0
+
+    row10 = batch_df.iloc[2]
+    assert row10["Total Molecules"] == 1
+    assert row10["No Route"] == 1
+    assert row10["No Route (%)"] == 100.0
+
+    fig = plot_resolution_statistics(stats_df)
+    assert len(fig.axes) == 3
+    out_png = tmp_path / "resolution_stats.png"
+    fig.savefig(out_png)
+    plt.close(fig)
+    assert out_png.is_file() and out_png.stat().st_size > 0
+
+    # Edge cases: empty DataFrame and single unsolved-only batch
+    assert summarize_batch_statistics(pd.DataFrame()).empty
+    fig_empty = plot_resolution_statistics(pd.DataFrame())
+    assert len(fig_empty.axes) == 3
+    plt.close(fig_empty)
+
+    single_unsolved = stats_df[stats_df["source_file"] == "output-10.json.gz"]
+    fig_single = plot_resolution_statistics(single_unsolved)
+    assert len(fig_single.axes) == 3
+    plt.close(fig_single)
+
+    # Large batch count (> 30) exercises contiguous bar + downsampled ticks path
+    many_rows = [
+        {"source_file": f"output-{i}.json.gz", "status": ("solved", "partially solved", "unsolved")[i % 3]}
+        for i in range(1, 61)
+    ]
+    many_df = pd.DataFrame(many_rows)
+    many_batch_df = summarize_batch_statistics(many_df)
+    assert len(many_batch_df) == 60
+    fig_many = plot_resolution_statistics(many_df)
+    assert len(fig_many.axes) == 3
+    many_png = tmp_path / "resolution_stats_many.png"
+    fig_many.savefig(many_png)
+    plt.close(fig_many)
+    assert many_png.is_file() and many_png.stat().st_size > 0
 
 
 def test_light_script_format_and_no_helper_defs() -> None:

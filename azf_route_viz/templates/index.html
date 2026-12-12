@@ -200,6 +200,11 @@
             <img id="global-stats-plot" alt="Global AiZynthFinder route statistics" />
           </div>
 
+          <div class="plot-card">
+            <h3>Molecule Route Resolution: Overall &amp; Per Batch (JSON File)</h3>
+            <img id="resolution-stats-plot" alt="Overall and per-batch route resolution statistics" />
+          </div>
+
           <div id="stock-highlight-banner" class="hidden"></div>
 
           <div class="plot-card hidden" id="stock-plot-card">
@@ -216,6 +221,10 @@
           <details class="fold-panel">
             <summary>Distribution Summary (Steps, State Scores &amp; Needed Iterations)</summary>
             <div class="fold-body" id="table-numeric_summary"></div>
+          </details>
+          <details class="fold-panel">
+            <summary>Per-Batch Route Resolution Summary (Per JSON File)</summary>
+            <div class="fold-body" id="table-batch_summary"></div>
           </details>
           <details class="fold-panel">
             <summary>Stock Usage Summary (Route Contributions &amp; All-Building-Block Coverage)</summary>
