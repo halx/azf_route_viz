@@ -280,11 +280,66 @@ def test_ui_html_and_folded_tables(tmp_path: Path) -> None:
         assert resp.status_code == 200
         assert resp.headers.get("cache-control") == "no-store"
         html = resp.text
-        # All <details> table tabs must be folded by default (no `open` attribute)
-        details_tags = re.findall(r"<details\b[^>]*>", html)
-        assert len(details_tags) == 11  # 6 route tables + 5 global stats tables
-        for tag in details_tags:
-            assert "open" not in tag.lower()
+
+        # Browser-style workspace tablist: Dataset active initially; Explorer & Stats hidden
+        assert 'id="workspace-tabs"' in html
+        assert 'role="tablist"' in html
+        assert re.search(
+            r'id="tab-btn-dataset"[^>]*aria-selected="true"', html
+        ) is not None
+        assert re.search(
+            r'id="workspace-panel-dataset"[^>]*class="tab-panel"', html
+        ) is not None
+        assert re.search(
+            r'id="workspace-panel-explorer"[^>]*class="tab-panel hidden"', html
+        ) is not None
+        assert re.search(
+            r'id="workspace-panel-stats"[^>]*class="tab-panel hidden"', html
+        ) is not None
+
+        # Synthesis Route Viewer: diagram-first tab visible, all 5 detail/table panels hidden by default
+        assert 'id="route-tabs"' in html
+        assert re.search(
+            r'id="route-tab-diagram"[^>]*aria-selected="true"', html
+        ) is not None
+        assert re.search(
+            r'id="route-panel-diagram"[^>]*class="tab-panel"', html
+        ) is not None
+        for hidden_panel in (
+            "route-panel-scores",
+            "route-panel-precursors",
+            "route-panel-reactions",
+            "route-panel-stored_routes",
+            "route-panel-json_schema",
+        ):
+            assert (
+                re.search(rf'id="{hidden_panel}"[^>]*class="tab-panel hidden"', html)
+                is not None
+            ), f"{hidden_panel} should be hidden by default"
+
+        # Batch Statistics: Global Distributions active initially; other panels & sub-tables hidden
+        assert 'id="stats-tabs"' in html
+        assert 'id="stats-table-tabs"' in html
+        assert re.search(
+            r'id="stats-panel-global"[^>]*class="tab-panel"', html
+        ) is not None
+        for hidden_stats_panel in (
+            "stats-panel-resolution",
+            "stats-panel-stock",
+            "stats-panel-tables",
+        ):
+            assert (
+                re.search(
+                    rf'id="{hidden_stats_panel}"[^>]*class="tab-panel hidden"', html
+                )
+                is not None
+            )
+
+        # File picker modal non-clipping structure
+        assert 'id="fs-current-path"' in html
+        assert 'class="fs-selection-box"' in html
+        assert 'id="fs-selection-preview"' in html
+
         assert 'id="route-scores-bar"' in html
         assert 'id="table-route_scores"' in html
         assert 'id="resolution-stats-plot"' in html
@@ -294,7 +349,13 @@ def test_ui_html_and_folded_tables(tmp_path: Path) -> None:
         js_match = re.search(r"/static/app\.js\?v=([0-9a-f]{12})", html)
         assert css_match is not None
         assert js_match is not None
-        assert client.get(css_match.group(0)).status_code == 200
+
+        css_resp = client.get(css_match.group(0))
+        assert css_resp.status_code == 200
+        assert "overflow-wrap: anywhere" in css_resp.text
+        assert "flex-shrink: 0" in css_resp.text
+        assert ".browser-tab.active" in css_resp.text
+
         js_resp = client.get(js_match.group(0))
         assert js_resp.status_code == 200
         assert "route-scores-bar" in js_resp.text
@@ -302,6 +363,8 @@ def test_ui_html_and_folded_tables(tmp_path: Path) -> None:
         assert "resolution-stats-plot" in js_resp.text
         assert "resolution_url" in js_resp.text
         assert "table-batch_summary" in js_resp.text
+        assert "switchTabGroup" in js_resp.text
+        assert "syncPathInputDisplay" in js_resp.text
 
 
 def test_filesystem_browser_sibling_detection_and_root_confinement(tmp_path: Path) -> None:
@@ -381,6 +444,8 @@ def test_session_molecules_route_and_eager_stats_workflow(tmp_path: Path) -> Non
         r0 = route0.json()
         assert r0["found"] is True
         assert r0["route_idx"] == 0
+        assert r0["route_options"][0]["short_label"] == "Route #0 · Solved · 1 step (0.99)"
+        assert "state=" in r0["route_options"][0]["label"]
         assert r0["active_route"]["status"] == "solved"
         assert r0["active_route"]["is_single_vendor"] is True
         assert r0["active_route"]["stocks_all_building_blocks"] == ["zinc"]

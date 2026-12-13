@@ -9,239 +9,632 @@
 <body>
   <header class="app-header">
     <div class="header-inner">
-      <div>
-        <h1>AiZynthFinder Synthesis Route Visualizer</h1>
-        <p class="subtitle">
-          Interactive REINVENT top-molecule explorer, retrosynthesis route viewer, and batch statistics dashboard
-        </p>
+      <div class="header-brand">
+        <h1>AiZynthFinder Route Visualizer</h1>
+        <p class="subtitle">REINVENT top-molecule explorer, retrosynthesis route viewer, and batch statistics</p>
       </div>
-      <div id="session-badge" class="session-badge hidden"></div>
+      <div class="header-right">
+        {% if allowed_root %}
+        <span class="root-pill" title="Filesystem access confined to root">Root: <code>{{ allowed_root }}</code></span>
+        {% endif %}
+        <button
+          type="button"
+          id="session-badge"
+          class="session-badge hidden"
+          title="Return to Dataset tab to switch or reload inputs"
+        ></button>
+      </div>
     </div>
   </header>
 
   <main class="container">
-    <!-- Section 1: Input Selection -->
-    <section class="card" id="input-section">
-      <div class="section-header">
-        <h2>1. Select Input Files &amp; Top N</h2>
-        {% if allowed_root %}
-        <span class="root-pill" title="Filesystem access confined to root">Root: <code>{{ allowed_root }}</code></span>
-        {% endif %}
-      </div>
+    <!-- Level 1: Primary Workspace Browser Tabs -->
+    <div class="browser-tab-shell">
+      <nav class="browser-tabs browser-tabs-primary" id="workspace-tabs" role="tablist" aria-label="Workspace">
+        <button
+          type="button"
+          class="browser-tab active"
+          id="tab-btn-dataset"
+          data-workspace-tab="dataset"
+          role="tab"
+          aria-selected="true"
+          aria-controls="workspace-panel-dataset"
+        >
+          <span>Dataset</span>
+        </button>
+        <button
+          type="button"
+          class="browser-tab"
+          id="tab-btn-explorer"
+          data-workspace-tab="explorer"
+          role="tab"
+          aria-selected="false"
+          aria-controls="workspace-panel-explorer"
+          disabled
+        >
+          <span>Route Explorer</span>
+          <span class="tab-badge hidden" id="badge-mol-count"></span>
+        </button>
+        <button
+          type="button"
+          class="browser-tab"
+          id="tab-btn-stats"
+          data-workspace-tab="stats"
+          role="tab"
+          aria-selected="false"
+          aria-controls="workspace-panel-stats"
+          disabled
+        >
+          <span>Batch Statistics</span>
+          <span class="tab-badge hidden" id="badge-stats-count"></span>
+        </button>
+      </nav>
 
-      <form id="load-form" class="input-grid">
-        <div class="field-group">
-          <label for="csv-path">REINVENT Stage CSV (<code>*.csv</code>)</label>
-          <div class="path-input-row">
-            <input
-              id="csv-path"
-              name="csv_path"
-              type="text"
-              placeholder="/path/to/stage1_1.csv"
-              value="{{ default_csv }}"
-              required
-            />
-            <button type="button" class="btn btn-secondary" id="browse-csv-btn">Browse…</button>
+      <div class="browser-tab-surface workspace-surface">
+        <!-- Workspace Tab 1: Dataset Setup -->
+        <div
+          id="workspace-panel-dataset"
+          class="tab-panel"
+          role="tabpanel"
+          aria-labelledby="tab-btn-dataset"
+        >
+          <section id="input-section">
+            <div class="section-header">
+              <div>
+                <h2>Load REINVENT &amp; AiZynthFinder Outputs</h2>
+                <p class="section-desc">
+                  Choose a REINVENT stage CSV and the directory containing AiZynthFinder batch JSON files.
+                </p>
+              </div>
+              {% if allowed_root %}
+              <span class="root-pill root-pill-light" title="Filesystem access confined to root">
+                Root: <code>{{ allowed_root }}</code>
+              </span>
+              {% endif %}
+            </div>
+
+            <form id="load-form" class="dataset-form">
+              <div class="field-group">
+                <label for="csv-path">REINVENT Stage CSV (<code>*.csv</code>)</label>
+                <div class="path-input-row">
+                  <input
+                    id="csv-path"
+                    name="csv_path"
+                    type="text"
+                    placeholder="/path/to/stage1_1.csv"
+                    value="{{ default_csv }}"
+                    required
+                  />
+                  <button type="button" class="btn btn-secondary" id="browse-csv-btn">Browse…</button>
+                </div>
+              </div>
+
+              <div class="field-group">
+                <label for="azf-dir">AiZynthFinder JSON Output Directory</label>
+                <div class="path-input-row">
+                  <input
+                    id="azf-dir"
+                    name="azf_output_dir"
+                    type="text"
+                    placeholder="/path/to/reinvent-aizynthfinder-outputs"
+                    value="{{ default_azf_dir }}"
+                    required
+                  />
+                  <button type="button" class="btn btn-secondary" id="browse-dir-btn">Browse…</button>
+                </div>
+                <small id="sibling-hint" class="hint-text"></small>
+              </div>
+
+              <div class="dataset-actions-row">
+                <div class="field-group field-topn">
+                  <label for="top-n">Top N Molecules</label>
+                  <div class="topn-input-wrap">
+                    <input
+                      id="top-n"
+                      name="top_n"
+                      type="number"
+                      min="1"
+                      max="{{ max_top_n }}"
+                      value="50"
+                      required
+                    />
+                    <span class="hint-text">1–{{ max_top_n }}</span>
+                  </div>
+                </div>
+
+                <div class="field-submit">
+                  <button type="submit" class="btn btn-primary" id="load-dataset-btn">Load Dataset</button>
+                </div>
+              </div>
+            </form>
+
+            <div id="input-error" class="alert alert-error hidden" role="alert"></div>
+            <div id="input-status" class="status-line hidden"></div>
+          </section>
+        </div>
+
+        <!-- Workspace Tab 2: Route Explorer (Split Pane: Molecules + Route Viewer) -->
+        <div
+          id="workspace-panel-explorer"
+          class="tab-panel hidden"
+          role="tabpanel"
+          aria-labelledby="tab-btn-explorer"
+        >
+          <div id="explorer-split" class="explorer-split">
+            <!-- Left Pane: Top Molecules -->
+            <section class="pane-card molecules-pane" id="molecules-section">
+              <div class="section-header compact-header">
+                <h2>Top Molecules</h2>
+                <div class="grid-controls">
+                  <input
+                    id="mol-search"
+                    type="search"
+                    placeholder="Filter SMILES, Rank, step…"
+                    aria-label="Filter molecules"
+                  />
+                  <select id="mol-sort" aria-label="Sort molecules">
+                    <option value="">Rank (default)</option>
+                    <option value="Score:desc">Score ↓</option>
+                    <option value="Score:asc">Score ↑</option>
+                    <option value="step:asc">Step ↑</option>
+                    <option value="step:desc">Step ↓</option>
+                  </select>
+                  <select id="mol-page-size" aria-label="Items per page">
+                    <option value="12" selected>12 / page</option>
+                    <option value="24">24 / page</option>
+                    <option value="48">48 / page</option>
+                  </select>
+                  <button
+                    type="button"
+                    class="btn btn-secondary btn-sm"
+                    id="toggle-manual-smiles-btn"
+                    aria-expanded="false"
+                    aria-controls="manual-smiles-bar"
+                  >
+                    Manual SMILES
+                  </button>
+                </div>
+              </div>
+
+              <div id="manual-smiles-bar" class="manual-smiles-bar hidden">
+                <label for="manual-smiles-input">SMILES lookup:</label>
+                <input
+                  id="manual-smiles-input"
+                  type="text"
+                  placeholder="Paste any SMILES string (even outside Top N)…"
+                />
+                <button type="button" class="btn btn-secondary btn-sm" id="manual-smiles-btn">Look Up</button>
+              </div>
+
+              <div id="molecules-grid" class="mol-grid" role="radiogroup" aria-label="Top molecules"></div>
+
+              <div class="pagination-bar">
+                <span id="pagination-info" class="muted"></span>
+                <div class="pagination-buttons">
+                  <button type="button" class="btn btn-secondary btn-sm" id="prev-page-btn">← Prev</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="next-page-btn">Next →</button>
+                </div>
+              </div>
+            </section>
+
+            <!-- Right Pane: Diagram-First Synthesis Route Viewer -->
+            <section class="pane-card route-pane" id="route-section">
+              <div class="route-header">
+                <div class="route-header-title">
+                  <h2>Synthesis Route</h2>
+                  <span id="route-target-pill" class="target-pill hidden"></span>
+                  <span id="route-status-badge" class="status-badge hidden"></span>
+                  <span id="route-vendor-badge" class="vendor-badge hidden"></span>
+                </div>
+                <div id="route-actions" class="route-actions hidden">
+                  <select id="route-select" aria-label="Select stored route"></select>
+                  <a id="download-route-btn" class="btn btn-secondary btn-sm" href="#" download>Download PNG</a>
+                  <button
+                    type="button"
+                    class="btn btn-secondary btn-sm"
+                    id="toggle-wide-route-btn"
+                    aria-pressed="false"
+                    title="Expand route viewer to full width"
+                  >
+                    Wide View
+                  </button>
+                </div>
+              </div>
+
+              <div id="route-loading" class="loading-box hidden">Loading synthesis route…</div>
+              <div id="route-error" class="alert alert-error hidden" role="alert"></div>
+              <div id="route-not-found" class="alert alert-warn hidden"></div>
+
+              <div id="route-content" class="hidden">
+                <!-- Route Detail Browser Tabs -->
+                <nav class="browser-tabs browser-tabs-sub" id="route-tabs" role="tablist" aria-label="Synthesis Route Details">
+                  <button
+                    type="button"
+                    class="browser-tab active"
+                    id="route-tab-diagram"
+                    data-route-tab="diagram"
+                    role="tab"
+                    aria-selected="true"
+                    aria-controls="route-panel-diagram"
+                  >
+                    <span>Diagram</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="browser-tab"
+                    id="route-tab-scores"
+                    data-route-tab="scores"
+                    role="tab"
+                    aria-selected="false"
+                    aria-controls="route-panel-scores"
+                  >
+                    <span>Scores &amp; Summary</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="browser-tab"
+                    id="route-tab-precursors"
+                    data-route-tab="precursors"
+                    role="tab"
+                    aria-selected="false"
+                    aria-controls="route-panel-precursors"
+                  >
+                    <span>Precursors</span>
+                    <span class="tab-badge" id="count-precursors">0</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="browser-tab"
+                    id="route-tab-reactions"
+                    data-route-tab="reactions"
+                    role="tab"
+                    aria-selected="false"
+                    aria-controls="route-panel-reactions"
+                  >
+                    <span>Reaction Steps</span>
+                    <span class="tab-badge" id="count-reactions">0</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="browser-tab"
+                    id="route-tab-stored_routes"
+                    data-route-tab="stored_routes"
+                    role="tab"
+                    aria-selected="false"
+                    aria-controls="route-panel-stored_routes"
+                  >
+                    <span>Stored Routes</span>
+                    <span class="tab-badge" id="count-stored_routes">0</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="browser-tab"
+                    id="route-tab-json_schema"
+                    data-route-tab="json_schema"
+                    role="tab"
+                    aria-selected="false"
+                    aria-controls="route-panel-json_schema"
+                  >
+                    <span>Schema</span>
+                    <span class="tab-badge" id="count-json_schema">0</span>
+                  </button>
+                </nav>
+
+                <div class="browser-tab-surface route-tab-surface">
+                  <!-- Diagram Tab (Clean, Diagram-First) -->
+                  <div
+                    id="route-panel-diagram"
+                    class="tab-panel"
+                    role="tabpanel"
+                    aria-labelledby="route-tab-diagram"
+                  >
+                    <div class="route-image-wrap" id="route-image-wrap">
+                      <img id="route-image" alt="AiZynthFinder synthesis route" />
+                    </div>
+                    <div class="border-legend" id="route-legend">
+                      <span class="legend-item">
+                        <span class="legend-dot legend-dot-instock"></span>In stock
+                      </span>
+                      <span class="legend-item">
+                        <span class="legend-dot legend-dot-nonstock"></span>Not in stock / unresolved leaf
+                      </span>
+                    </div>
+                  </div>
+
+                  <!-- Scores & Summary Tab (Hidden by default) -->
+                  <div
+                    id="route-panel-scores"
+                    class="tab-panel hidden"
+                    role="tabpanel"
+                    aria-labelledby="route-tab-scores"
+                  >
+                    <div id="route-meta-bar" class="route-meta-bar"></div>
+                    <div id="route-scores-bar" class="route-scores-bar hidden"></div>
+                    <div class="detail-subsection">
+                      <div class="detail-subsection-header">
+                        <h3>Route Scores</h3>
+                        <span class="badge-count" id="count-route_scores"></span>
+                      </div>
+                      <div class="table-scroll" id="table-route_scores"></div>
+                    </div>
+                    <div class="detail-subsection">
+                      <div class="detail-subsection-header">
+                        <h3>Target &amp; Search Summary</h3>
+                        <span class="badge-count" id="count-target_summary"></span>
+                      </div>
+                      <div class="table-scroll" id="table-target_summary"></div>
+                    </div>
+                  </div>
+
+                  <!-- Precursors Tab (Hidden by default) -->
+                  <div
+                    id="route-panel-precursors"
+                    class="tab-panel hidden"
+                    role="tabpanel"
+                    aria-labelledby="route-tab-precursors"
+                  >
+                    <div class="table-scroll" id="table-precursors"></div>
+                  </div>
+
+                  <!-- Reaction Steps Tab (Hidden by default) -->
+                  <div
+                    id="route-panel-reactions"
+                    class="tab-panel hidden"
+                    role="tabpanel"
+                    aria-labelledby="route-tab-reactions"
+                  >
+                    <div class="table-scroll" id="table-reactions"></div>
+                  </div>
+
+                  <!-- Stored Routes Tab (Hidden by default) -->
+                  <div
+                    id="route-panel-stored_routes"
+                    class="tab-panel hidden"
+                    role="tabpanel"
+                    aria-labelledby="route-tab-stored_routes"
+                  >
+                    <p class="tab-helper-note">Click any stored route row to switch the displayed diagram.</p>
+                    <div class="table-scroll" id="table-stored_routes"></div>
+                  </div>
+
+                  <!-- JSON Schema Tab (Hidden by default) -->
+                  <div
+                    id="route-panel-json_schema"
+                    class="tab-panel hidden"
+                    role="tabpanel"
+                    aria-labelledby="route-tab-json_schema"
+                  >
+                    <div class="table-scroll" id="table-json_schema"></div>
+                  </div>
+                </div>
+              </div>
+            </section>
           </div>
         </div>
 
-        <div class="field-group">
-          <label for="azf-dir">AiZynthFinder JSON Output Directory</label>
-          <div class="path-input-row">
-            <input
-              id="azf-dir"
-              name="azf_output_dir"
-              type="text"
-              placeholder="/path/to/reinvent-aizynthfinder-outputs"
-              value="{{ default_azf_dir }}"
-              required
-            />
-            <button type="button" class="btn btn-secondary" id="browse-dir-btn">Browse…</button>
-          </div>
-          <small id="sibling-hint" class="hint-text"></small>
-        </div>
+        <!-- Workspace Tab 3: Batch Statistics -->
+        <div
+          id="workspace-panel-stats"
+          class="tab-panel hidden"
+          role="tabpanel"
+          aria-labelledby="tab-btn-stats"
+        >
+          <section id="stats-section">
+            <div class="section-header">
+              <h2>Batch Statistics Across AiZynthFinder JSON Outputs</h2>
+              <span id="stats-summary-pill" class="muted"></span>
+            </div>
 
-        <div class="field-group field-topn">
-          <label for="top-n">Top N Molecules</label>
-          <input
-            id="top-n"
-            name="top_n"
-            type="number"
-            min="1"
-            max="{{ max_top_n }}"
-            value="50"
-            required
-          />
-          <small class="hint-text">1–{{ max_top_n }}</small>
-        </div>
+            <div id="stats-loading" class="loading-box hidden">
+              Scanning batch JSON files and generating global &amp; stock statistics…
+            </div>
+            <div id="stats-error" class="alert alert-error hidden" role="alert"></div>
 
-        <div class="field-group field-submit">
-          <button type="submit" class="btn btn-primary" id="load-dataset-btn">Load Dataset</button>
-        </div>
-      </form>
+            <div id="stats-content" class="hidden">
+              <div id="stats-kpi-bar" class="stats-kpi-grid"></div>
 
-      <div id="input-error" class="alert alert-error hidden" role="alert"></div>
-      <div id="input-status" class="status-line hidden"></div>
-    </section>
+              <!-- Level 2: Statistics Browser Tabs -->
+              <nav class="browser-tabs browser-tabs-sub" id="stats-tabs" role="tablist" aria-label="Statistics Views">
+                <button
+                  type="button"
+                  class="browser-tab active"
+                  id="stats-tab-global"
+                  data-stats-tab="global"
+                  role="tab"
+                  aria-selected="true"
+                  aria-controls="stats-panel-global"
+                >
+                  <span>Global Distributions</span>
+                </button>
+                <button
+                  type="button"
+                  class="browser-tab"
+                  id="stats-tab-resolution"
+                  data-stats-tab="resolution"
+                  role="tab"
+                  aria-selected="false"
+                  aria-controls="stats-panel-resolution"
+                >
+                  <span>Per-Batch Resolution</span>
+                </button>
+                <button
+                  type="button"
+                  class="browser-tab"
+                  id="stats-tab-stock"
+                  data-stats-tab="stock"
+                  role="tab"
+                  aria-selected="false"
+                  aria-controls="stats-panel-stock"
+                >
+                  <span>Stock &amp; Vendors</span>
+                </button>
+                <button
+                  type="button"
+                  class="browser-tab"
+                  id="stats-tab-tables"
+                  data-stats-tab="tables"
+                  role="tab"
+                  aria-selected="false"
+                  aria-controls="stats-panel-tables"
+                >
+                  <span>Summary Tables</span>
+                </button>
+              </nav>
 
-    <!-- Section 2: Molecule Grid (mols2grid-like, single selection) -->
-    <section class="card hidden" id="molecules-section">
-      <div class="section-header">
-        <h2>2. Top Molecules (Select One)</h2>
-        <div class="grid-controls">
-          <input
-            id="mol-search"
-            type="search"
-            placeholder="Filter by SMILES, Rank, or step…"
-            aria-label="Filter molecules"
-          />
-          <select id="mol-sort" aria-label="Sort molecules">
-            <option value="">Sort: Rank (default)</option>
-            <option value="Score:desc">Score (high → low)</option>
-            <option value="Score:asc">Score (low → high)</option>
-            <option value="step:asc">Step (low → high)</option>
-            <option value="step:desc">Step (high → low)</option>
-          </select>
-          <select id="mol-page-size" aria-label="Items per page">
-            <option value="12" selected>12 / page</option>
-            <option value="24">24 / page</option>
-            <option value="48">48 / page</option>
-          </select>
+              <div class="browser-tab-surface stats-tab-surface">
+                <div
+                  id="stats-panel-global"
+                  class="tab-panel"
+                  role="tabpanel"
+                  aria-labelledby="stats-tab-global"
+                >
+                  <div class="plot-card">
+                    <h3>Route Resolution, Steps, State Scores &amp; Iterations</h3>
+                    <img id="global-stats-plot" alt="Global AiZynthFinder route statistics" />
+                  </div>
+                </div>
+
+                <div
+                  id="stats-panel-resolution"
+                  class="tab-panel hidden"
+                  role="tabpanel"
+                  aria-labelledby="stats-tab-resolution"
+                >
+                  <div class="plot-card" id="resolution-plot-card">
+                    <h3>Molecule Route Resolution: Overall &amp; Per Batch (JSON File)</h3>
+                    <img id="resolution-stats-plot" alt="Overall and per-batch route resolution statistics" />
+                  </div>
+                </div>
+
+                <div
+                  id="stats-panel-stock"
+                  class="tab-panel hidden"
+                  role="tabpanel"
+                  aria-labelledby="stats-tab-stock"
+                >
+                  <div id="stock-highlight-banner" class="hidden"></div>
+                  <div class="plot-card hidden" id="stock-plot-card">
+                    <h3>Stock Catalog Usage &amp; Single-Vendor Route Coverage</h3>
+                    <img id="stock-stats-plot" alt="Stock catalog usage and single-vendor coverage" />
+                  </div>
+                  <div id="stock-empty-note" class="alert alert-warn hidden">
+                    No solved or partially solved routes with stock annotations were found in this run.
+                  </div>
+                </div>
+
+                <div
+                  id="stats-panel-tables"
+                  class="tab-panel hidden"
+                  role="tabpanel"
+                  aria-labelledby="stats-tab-tables"
+                >
+                  <nav class="browser-tabs browser-tabs-sub" id="stats-table-tabs" role="tablist" aria-label="Summary Tables">
+                    <button
+                      type="button"
+                      class="browser-tab active"
+                      id="stats-table-tab-status_summary"
+                      data-stats-table-tab="status_summary"
+                      role="tab"
+                      aria-selected="true"
+                      aria-controls="stats-table-panel-status_summary"
+                    >
+                      <span>Route Resolution</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="browser-tab"
+                      id="stats-table-tab-numeric_summary"
+                      data-stats-table-tab="numeric_summary"
+                      role="tab"
+                      aria-selected="false"
+                      aria-controls="stats-table-panel-numeric_summary"
+                    >
+                      <span>Numeric Distributions</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="browser-tab"
+                      id="stats-table-tab-batch_summary"
+                      data-stats-table-tab="batch_summary"
+                      role="tab"
+                      aria-selected="false"
+                      aria-controls="stats-table-panel-batch_summary"
+                    >
+                      <span>Per-Batch (JSON)</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="browser-tab"
+                      id="stats-table-tab-stock_usage"
+                      data-stats-table-tab="stock_usage"
+                      role="tab"
+                      aria-selected="false"
+                      aria-controls="stats-table-panel-stock_usage"
+                    >
+                      <span>Stock Usage</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="browser-tab"
+                      id="stats-table-tab-vendor_coverage"
+                      data-stats-table-tab="vendor_coverage"
+                      role="tab"
+                      aria-selected="false"
+                      aria-controls="stats-table-panel-vendor_coverage"
+                    >
+                      <span>Vendor Coverage</span>
+                    </button>
+                  </nav>
+
+                  <div class="browser-tab-surface stats-table-surface">
+                    <div
+                      id="stats-table-panel-status_summary"
+                      class="tab-panel table-scroll"
+                      role="tabpanel"
+                      aria-labelledby="stats-table-tab-status_summary"
+                    >
+                      <div id="table-status_summary"></div>
+                    </div>
+                    <div
+                      id="stats-table-panel-numeric_summary"
+                      class="tab-panel table-scroll hidden"
+                      role="tabpanel"
+                      aria-labelledby="stats-table-tab-numeric_summary"
+                    >
+                      <div id="table-numeric_summary"></div>
+                    </div>
+                    <div
+                      id="stats-table-panel-batch_summary"
+                      class="tab-panel table-scroll hidden"
+                      role="tabpanel"
+                      aria-labelledby="stats-table-tab-batch_summary"
+                    >
+                      <div id="table-batch_summary"></div>
+                    </div>
+                    <div
+                      id="stats-table-panel-stock_usage"
+                      class="tab-panel table-scroll hidden"
+                      role="tabpanel"
+                      aria-labelledby="stats-table-tab-stock_usage"
+                    >
+                      <div id="table-stock_usage"></div>
+                    </div>
+                    <div
+                      id="stats-table-panel-vendor_coverage"
+                      class="tab-panel table-scroll hidden"
+                      role="tabpanel"
+                      aria-labelledby="stats-table-tab-vendor_coverage"
+                    >
+                      <div id="table-vendor_coverage"></div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
         </div>
       </div>
-
-      <div class="manual-smiles-bar">
-        <label for="manual-smiles-input">Optional manual SMILES lookup:</label>
-        <input
-          id="manual-smiles-input"
-          type="text"
-          placeholder="Paste any SMILES string (including molecules outside Top N)…"
-        />
-        <button type="button" class="btn btn-secondary" id="manual-smiles-btn">Look Up SMILES</button>
-      </div>
-
-      <div id="molecules-grid" class="mol-grid" role="radiogroup" aria-label="Top molecules"></div>
-
-      <div class="pagination-bar">
-        <span id="pagination-info" class="muted"></span>
-        <div class="pagination-buttons">
-          <button type="button" class="btn btn-secondary" id="prev-page-btn">← Previous</button>
-          <button type="button" class="btn btn-secondary" id="next-page-btn">Next →</button>
-        </div>
-      </div>
-    </section>
-
-    <!-- Section 3: Route Viewer + Folded Tables -->
-    <section class="card hidden" id="route-section">
-      <div class="section-header">
-        <h2>3. Synthesis Route Viewer</h2>
-        <div id="route-actions" class="route-actions hidden">
-          <select id="route-select" aria-label="Select stored route"></select>
-          <a id="download-route-btn" class="btn btn-secondary" href="#" download>Download PNG</a>
-        </div>
-      </div>
-
-      <div id="route-loading" class="loading-box hidden">Loading synthesis route…</div>
-      <div id="route-error" class="alert alert-error hidden" role="alert"></div>
-      <div id="route-not-found" class="alert alert-warn hidden"></div>
-
-      <div id="route-content" class="hidden">
-        <div id="route-meta-bar" class="route-meta-bar"></div>
-        <div id="route-scores-bar" class="route-scores-bar hidden"></div>
-        <div class="border-legend">
-          Border legend:
-          <span class="legend-instock">In stock (green)</span> |
-          <span class="legend-nonstock">Not in stock / unresolved leaf (orange)</span>
-        </div>
-        <div class="route-image-wrap">
-          <img id="route-image" alt="AiZynthFinder synthesis route" />
-        </div>
-
-        <div class="accordion-group">
-          <details class="fold-panel">
-            <summary>Route Scores <span class="badge-count" id="count-route_scores"></span></summary>
-            <div class="fold-body" id="table-route_scores"></div>
-          </details>
-          <details class="fold-panel">
-            <summary>Precursors &amp; Stock Availability <span class="badge-count" id="count-precursors"></span></summary>
-            <div class="fold-body" id="table-precursors"></div>
-          </details>
-          <details class="fold-panel">
-            <summary>Reaction Steps Metadata <span class="badge-count" id="count-reactions"></span></summary>
-            <div class="fold-body" id="table-reactions"></div>
-          </details>
-          <details class="fold-panel">
-            <summary>Target &amp; Search Summary <span class="badge-count" id="count-target_summary"></span></summary>
-            <div class="fold-body" id="table-target_summary"></div>
-          </details>
-          <details class="fold-panel">
-            <summary>Stored Routes <span class="badge-count" id="count-stored_routes"></span></summary>
-            <div class="fold-body" id="table-stored_routes"></div>
-          </details>
-          <details class="fold-panel">
-            <summary>JSON Schema <span class="badge-count" id="count-json_schema"></span></summary>
-            <div class="fold-body" id="table-json_schema"></div>
-          </details>
-        </div>
-      </div>
-    </section>
-
-    <!-- Section 4: Global Statistics (Graphs displayed right away, tables folded by default) -->
-    <section class="card hidden" id="stats-section">
-      <div class="section-header">
-        <h2>4. Global Statistics Across All AiZynthFinder JSON Files</h2>
-        <span id="stats-summary-pill" class="muted"></span>
-      </div>
-
-      <div id="stats-loading" class="loading-box hidden">
-        Scanning batch JSON files and generating global &amp; stock statistics…
-      </div>
-      <div id="stats-error" class="alert alert-error hidden" role="alert"></div>
-
-      <div id="stats-content" class="hidden">
-        <div class="stats-plots">
-          <div class="plot-card">
-            <h3>Route Resolution, Steps, State Scores &amp; Iterations</h3>
-            <img id="global-stats-plot" alt="Global AiZynthFinder route statistics" />
-          </div>
-
-          <div class="plot-card" id="resolution-plot-card">
-            <h3>Molecule Route Resolution: Overall &amp; Per Batch (JSON File)</h3>
-            <img id="resolution-stats-plot" alt="Overall and per-batch route resolution statistics" />
-          </div>
-
-          <div id="stock-highlight-banner" class="hidden"></div>
-
-          <div class="plot-card hidden" id="stock-plot-card">
-            <h3>Stock Catalog Usage &amp; Single-Vendor Route Coverage</h3>
-            <img id="stock-stats-plot" alt="Stock catalog usage and single-vendor coverage" />
-          </div>
-        </div>
-
-        <div class="accordion-group">
-          <details class="fold-panel">
-            <summary>Global Route Resolution Statistics (Unsolved vs Partially Solved vs Fully Solved)</summary>
-            <div class="fold-body" id="table-status_summary"></div>
-          </details>
-          <details class="fold-panel">
-            <summary>Distribution Summary (Steps, State Scores &amp; Needed Iterations)</summary>
-            <div class="fold-body" id="table-numeric_summary"></div>
-          </details>
-          <details class="fold-panel">
-            <summary>Per-Batch Route Resolution Summary (Per JSON File)</summary>
-            <div class="fold-body" id="table-batch_summary"></div>
-          </details>
-          <details class="fold-panel">
-            <summary>Stock Usage Summary (Route Contributions &amp; All-Building-Block Coverage)</summary>
-            <div class="fold-body" id="table-stock_usage"></div>
-          </details>
-          <details class="fold-panel">
-            <summary>Single-Vendor vs. Multi-Vendor Route Coverage</summary>
-            <div class="fold-body" id="table-vendor_coverage"></div>
-          </details>
-        </div>
-      </div>
-    </section>
+    </div>
   </main>
 
   <!-- Server-side File/Directory Picker Modal -->
@@ -253,13 +646,16 @@
         <button type="button" class="btn-close" id="fs-close-btn" aria-label="Close">×</button>
       </div>
       <div class="modal-path-bar">
-        <button type="button" class="btn btn-secondary" id="fs-up-btn">↑ Up</button>
+        <button type="button" class="btn btn-secondary btn-sm" id="fs-up-btn">↑ Up</button>
         <code id="fs-current-path" class="fs-current-path"></code>
       </div>
       <div id="fs-error" class="alert alert-error hidden"></div>
       <div id="fs-entries" class="fs-entries"></div>
       <div class="modal-footer">
-        <span id="fs-selection-preview" class="muted"></span>
+        <div class="fs-selection-box">
+          <span id="fs-selection-label" class="fs-selection-label">Selected path</span>
+          <code id="fs-selection-preview" class="fs-selection-preview"></code>
+        </div>
         <div class="modal-footer-actions">
           <button type="button" class="btn btn-secondary" id="fs-cancel-btn">Cancel</button>
           <button type="button" class="btn btn-primary" id="fs-choose-btn">Select</button>

@@ -675,11 +675,28 @@ class SessionStore:
                 if isinstance(sc, (int, float)) and isinstance(sa, (int, float))
                 else f"Route {r_idx} [{status_label}]"
             )
+            if status_raw == "solved":
+                human_status = "Solved"
+            elif status_raw == "partially solved":
+                human_status = "Partial"
+            else:
+                human_status = "Unsolved"
+            if pd.notna(nr):
+                nr_int = int(nr)
+                steps_text = f"{nr_int} step" if nr_int == 1 else f"{nr_int} steps"
+            else:
+                steps_text = ""
+            score_text = f" ({sc:.2f})" if isinstance(sc, (int, float)) else ""
+            if steps_text:
+                short_label = f"Route #{r_idx} · {human_status} · {steps_text}{score_text}"
+            else:
+                short_label = f"Route #{r_idx} · {human_status}{score_text}"
             route_options.append(
                 {
                     "route_idx": r_idx,
                     "status": status_raw,
                     "label": label,
+                    "short_label": short_label,
                 }
             )
 

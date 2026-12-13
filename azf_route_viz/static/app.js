@@ -4,6 +4,7 @@
   const state = {
     sessionId: null,
     selectedRowIdx: null,
+    selectedRank: null,
     selectedSmiles: null,
     page: 1,
     pageSize: 12,
@@ -11,6 +12,8 @@
     search: "",
     sortBy: "",
     sortDir: "asc",
+    wideRoute: false,
+    autoSwitchedToScores: false,
   };
 
   const fsState = {
@@ -23,11 +26,11 @@
   const $ = (id) => document.getElementById(id);
 
   function show(el) {
-    el.classList.remove("hidden");
+    if (el) el.classList.remove("hidden");
   }
 
   function hide(el) {
-    el.classList.add("hidden");
+    if (el) el.classList.add("hidden");
   }
 
   function escapeHtml(value) {
@@ -49,6 +52,18 @@
     return String(val);
   }
 
+  function syncPathInputDisplay(inputEl) {
+    if (!inputEl) return;
+    inputEl.title = inputEl.value || "";
+    if (document.activeElement !== inputEl) {
+      requestAnimationFrame(() => {
+        if (document.activeElement !== inputEl) {
+          inputEl.scrollLeft = inputEl.scrollWidth;
+        }
+      });
+    }
+  }
+
   async function apiJson(url, options = {}) {
     const resp = await fetch(url, options);
     const data = await resp.json().catch(() => ({}));
@@ -60,6 +75,71 @@
       throw err;
     }
     return data;
+  }
+
+  // ---- Generic Browser Tab Group Controller ----
+  function switchTabGroup(tablistId, dataAttr, panelPrefix, targetKey) {
+    const tablist = $(tablistId);
+    if (!tablist) return;
+    const buttons = Array.from(tablist.querySelectorAll(`[${dataAttr}]`));
+    for (const btn of buttons) {
+      const key = btn.getAttribute(dataAttr);
+      const isActive = key === targetKey;
+      btn.classList.toggle("active", isActive);
+      btn.setAttribute("aria-selected", isActive ? "true" : "false");
+      const panel = $(`${panelPrefix}${key}`);
+      if (panel) {
+        panel.classList.toggle("hidden", !isActive);
+      }
+    }
+  }
+
+  function initTabGroup(tablistId, dataAttr, panelPrefix) {
+    const tablist = $(tablistId);
+    if (!tablist) return;
+    const getEnabledButtons = () =>
+      Array.from(tablist.querySelectorAll(`[${dataAttr}]`)).filter(
+        (btn) => !btn.disabled
+      );
+
+    tablist.addEventListener("click", (e) => {
+      const btn = e.target.closest(`[${dataAttr}]`);
+      if (!btn || btn.disabled) return;
+      const key = btn.getAttribute(dataAttr);
+      if (key) {
+        switchTabGroup(tablistId, dataAttr, panelPrefix, key);
+      }
+    });
+
+    tablist.addEventListener("keydown", (e) => {
+      const currentBtn = e.target.closest(`[${dataAttr}]`);
+      if (!currentBtn) return;
+      const enabled = getEnabledButtons();
+      if (enabled.length === 0) return;
+      const idx = enabled.indexOf(currentBtn);
+      if (idx === -1) return;
+
+      let nextIdx = null;
+      if (e.key === "ArrowRight") {
+        nextIdx = (idx + 1) % enabled.length;
+      } else if (e.key === "ArrowLeft") {
+        nextIdx = (idx - 1 + enabled.length) % enabled.length;
+      } else if (e.key === "Home") {
+        nextIdx = 0;
+      } else if (e.key === "End") {
+        nextIdx = enabled.length - 1;
+      }
+
+      if (nextIdx !== null) {
+        e.preventDefault();
+        const nextBtn = enabled[nextIdx];
+        const key = nextBtn.getAttribute(dataAttr);
+        if (key) {
+          switchTabGroup(tablistId, dataAttr, panelPrefix, key);
+          nextBtn.focus();
+        }
+      }
+    });
   }
 
   function renderDataTable(container, payload, options = {}) {
@@ -74,6 +154,11 @@
 
     const highlightCols = new Set(options.highlightColumns || []);
     const topHighlightVal = options.topHighlightVal ?? 0;
+    const activeRouteIdx =
+      options.activeRouteIdx !== undefined && options.activeRouteIdx !== null
+        ? Number(options.activeRouteIdx)
+        : null;
+    const onRowClick = typeof options.onRowClick === "function" ? options.onRowClick : null;
 
     let html = "<table class='data-table'><thead><tr>";
     for (const col of payload.columns) {
@@ -81,9 +166,19 @@
     }
     html += "</tr></thead><tbody>";
 
-    for (const row of payload.rows) {
+    payload.rows.forEach((row, rowIndex) => {
       const rowAllBb = Number(row["All BBs (Solved)"] ?? 0);
-      html += "<tr>";
+      const rowClasses = [];
+      if (onRowClick) rowClasses.push("clickable-row");
+      if (
+        activeRouteIdx !== null &&
+        row.route_idx !== undefined &&
+        Number(row.route_idx) === activeRouteIdx
+      ) {
+        rowClasses.push("active-route-row");
+      }
+      const trAttr = rowClasses.length > 0 ? ` class="${rowClasses.join(" ")}"` : "";
+      html += `<tr${trAttr} data-row-index="${rowIndex}">`;
       for (const col of payload.columns) {
         const raw = row[col];
         let text = raw === null || raw === undefined ? "-" : String(raw);
@@ -102,9 +197,21 @@
         html += `<td class="${cls}">${escapeHtml(text)}</td>`;
       }
       html += "</tr>";
-    }
+    });
     html += "</tbody></table>";
     container.innerHTML = html;
+
+    if (onRowClick) {
+      const trs = container.querySelectorAll("tbody tr");
+      trs.forEach((tr) => {
+        tr.addEventListener("click", () => {
+          const idx = Number(tr.dataset.rowIndex);
+          if (!Number.isNaN(idx) && payload.rows[idx]) {
+            onRowClick(payload.rows[idx]);
+          }
+        });
+      });
+    }
   }
 
   async function suggestOutputDir(csvPath) {
@@ -121,6 +228,7 @@
         const dirInput = $("azf-dir");
         if (!dirInput.value.trim()) {
           dirInput.value = data.suggested_dir;
+          syncPathInputDisplay(dirInput);
         }
         $("sibling-hint").textContent = `Detected sibling folder (${data.json_count} JSON files): ${data.suggested_dir}`;
       } else {
@@ -162,7 +270,9 @@
       state.sortBy = "";
       state.sortDir = "asc";
       state.selectedRowIdx = 0;
+      state.selectedRank = null;
       state.selectedSmiles = null;
+      state.autoSwitchedToScores = false;
 
       $("mol-search").value = "";
       $("mol-sort").value = "";
@@ -171,14 +281,21 @@
       $("input-status").textContent = `Loaded top ${session.molecule_count} unique valid molecules from ${session.csv_name} (${session.batch_file_count} AiZynthFinder batch files found).`;
       show($("input-status"));
 
-      $("session-badge").textContent = `${session.csv_name} · Top ${session.molecule_count} · ${session.batch_file_count} JSON files`;
+      $("session-badge").textContent = `${session.csv_name} · Top ${session.molecule_count} · ${session.batch_file_count} JSON`;
       show($("session-badge"));
 
-      show($("molecules-section"));
-      show($("route-section"));
-      show($("stats-section"));
+      // Enable workspace tabs & show counts
+      $("tab-btn-explorer").disabled = false;
+      $("tab-btn-stats").disabled = false;
+      $("badge-mol-count").textContent = String(session.molecule_count);
+      show($("badge-mol-count"));
+      $("badge-stats-count").textContent = "…";
+      show($("badge-stats-count"));
 
-      // Load molecules grid and kick off stats display immediately in parallel
+      // Switch directly to Route Explorer workspace tab
+      switchTabGroup("workspace-tabs", "data-workspace-tab", "workspace-panel-", "explorer");
+
+      // Load molecules grid and kick off stats display in parallel
       await Promise.all([
         loadMolecules(true),
         loadGlobalStats(),
@@ -190,6 +307,10 @@
       btn.disabled = false;
       btn.textContent = "Load Dataset";
     }
+  });
+
+  $("session-badge").addEventListener("click", () => {
+    switchTabGroup("workspace-tabs", "data-workspace-tab", "workspace-panel-", "dataset");
   });
 
   // ---- Molecules Grid ----
@@ -210,7 +331,7 @@
     state.totalPages = data.total_pages;
 
     $("pagination-info").textContent =
-      `Showing page ${data.page} of ${data.total_pages} (${data.total_items} molecule(s))`;
+      `Page ${data.page} / ${data.total_pages} (${data.total_items} molecules)`;
     $("prev-page-btn").disabled = data.page <= 1;
     $("next-page-btn").disabled = data.page >= data.total_pages;
 
@@ -224,6 +345,7 @@
 
     if (autoSelectFirst && data.items.length > 0) {
       state.selectedRowIdx = data.items[0].row_idx;
+      state.selectedRank = data.items[0].rank;
       state.selectedSmiles = data.items[0].smiles;
     }
 
@@ -239,7 +361,15 @@
       );
       card.title = tooltipLines.join("\n");
 
-      const fieldsHtml = Object.entries(item.fields || {})
+      const rawFields = item.fields || {};
+      const scoreVal = rawFields.Score;
+      const scorePillHtml =
+        scoreVal !== undefined && scoreVal !== null
+          ? `<span class="mol-score-pill">Score ${escapeHtml(scoreVal)}</span>`
+          : "";
+
+      const fieldsHtml = Object.entries(rawFields)
+        .filter(([k]) => k !== "Rank" && k !== "Score")
         .map(
           ([k, v]) =>
             `<div class="mol-field-item"><span class="mol-field-key">${escapeHtml(k)}</span><span class="mol-field-val">${escapeHtml(v)}</span></div>`
@@ -252,19 +382,20 @@
             <input type="radio" name="selected_mol" value="${item.row_idx}" ${isSelected ? "checked" : ""} />
             <span>Rank #${item.rank}</span>
           </label>
+          ${scorePillHtml}
         </div>
         <div class="mol-svg-box">${item.svg || "<span class='muted'>No 2D depiction</span>"}</div>
-        <div class="mol-fields">${fieldsHtml}</div>
+        ${fieldsHtml ? `<div class="mol-fields">${fieldsHtml}</div>` : ""}
       `;
 
       card.addEventListener("click", () => {
-        selectMoleculeByRow(item.row_idx, item.smiles);
+        selectMoleculeByRow(item.row_idx, item.smiles, item.rank);
       });
       grid.appendChild(card);
     }
 
     if (autoSelectFirst && state.selectedRowIdx !== null) {
-      await loadRoute({ rowIdx: state.selectedRowIdx });
+      await loadRoute({ rowIdx: state.selectedRowIdx, rank: state.selectedRank });
     }
   }
 
@@ -280,11 +411,12 @@
     }
   }
 
-  async function selectMoleculeByRow(rowIdx, smiles) {
+  async function selectMoleculeByRow(rowIdx, smiles, rank = null) {
     state.selectedRowIdx = rowIdx;
+    state.selectedRank = rank;
     state.selectedSmiles = smiles;
     updateCardSelectionHighlight();
-    await loadRoute({ rowIdx });
+    await loadRoute({ rowIdx, rank });
   }
 
   let searchTimer = null;
@@ -334,23 +466,68 @@
     }
   });
 
-  $("manual-smiles-btn").addEventListener("click", async () => {
+  $("toggle-manual-smiles-btn").addEventListener("click", () => {
+    const bar = $("manual-smiles-bar");
+    const isHidden = bar.classList.contains("hidden");
+    bar.classList.toggle("hidden", !isHidden);
+    $("toggle-manual-smiles-btn").setAttribute("aria-expanded", isHidden ? "true" : "false");
+    $("toggle-manual-smiles-btn").classList.toggle("btn-active-toggle", isHidden);
+    if (isHidden) {
+      $("manual-smiles-input").focus();
+    }
+  });
+
+  async function runManualSmilesLookup() {
     const smi = $("manual-smiles-input").value.trim();
     if (!smi || !state.sessionId) return;
     state.selectedRowIdx = null;
+    state.selectedRank = null;
     state.selectedSmiles = smi;
     updateCardSelectionHighlight();
     await loadRoute({ smiles: smi });
+  }
+
+  $("manual-smiles-btn").addEventListener("click", runManualSmilesLookup);
+  $("manual-smiles-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      runManualSmilesLookup();
+    }
+  });
+
+  $("toggle-wide-route-btn").addEventListener("click", () => {
+    state.wideRoute = !state.wideRoute;
+    const split = $("explorer-split");
+    const molsSection = $("molecules-section");
+    const btn = $("toggle-wide-route-btn");
+    split.classList.toggle("wide-route", state.wideRoute);
+    molsSection.classList.toggle("hidden", state.wideRoute);
+    btn.setAttribute("aria-pressed", state.wideRoute ? "true" : "false");
+    btn.classList.toggle("btn-active-toggle", state.wideRoute);
+    btn.textContent = state.wideRoute ? "Show Molecules" : "Wide View";
   });
 
   // ---- Route Viewer ----
-  async function loadRoute({ rowIdx = null, smiles = null, routeIdx = null }) {
+  async function loadRoute({ rowIdx = null, smiles = null, routeIdx = null, rank = null }) {
     if (!state.sessionId) return;
     show($("route-loading"));
     hide($("route-error"));
     hide($("route-not-found"));
     hide($("route-content"));
     hide($("route-actions"));
+    hide($("route-status-badge"));
+    hide($("route-vendor-badge"));
+
+    const effectiveRank = rank !== null ? rank : (rowIdx !== null ? rowIdx + 1 : null);
+    if (effectiveRank !== null) {
+      $("route-target-pill").textContent = `Rank #${effectiveRank}`;
+      show($("route-target-pill"));
+    } else if (smiles) {
+      $("route-target-pill").textContent = "Manual SMILES";
+      show($("route-target-pill"));
+    } else {
+      hide($("route-target-pill"));
+    }
 
     const params = new URLSearchParams();
     if (rowIdx !== null && rowIdx !== undefined) {
@@ -373,27 +550,43 @@
         return;
       }
 
+      if (data.row_idx !== null && data.row_idx !== undefined) {
+        $("route-target-pill").textContent = `Rank #${effectiveRank ?? data.row_idx + 1}`;
+        show($("route-target-pill"));
+      }
+
       if (!data.has_trees || !data.active_route) {
         $("route-not-found").textContent =
           `No reaction trees stored for ${data.matched_target} (source: ${data.source_file}).`;
         show($("route-not-found"));
         hide($("route-scores-bar"));
-        populateRouteTables(data.tables || {});
+        $("route-meta-bar").innerHTML = `<span>source: <code>${escapeHtml(data.source_file)}</code></span>`;
+        hide($("route-image-wrap"));
+        hide($("route-legend"));
+        populateRouteTables(data.tables || {}, null, data.row_idx, data.smiles);
         show($("route-content"));
-        hide($("route-image").parentElement);
+        state.autoSwitchedToScores = true;
+        switchTabGroup("route-tabs", "data-route-tab", "route-panel-", "scores");
         return;
       }
 
-      show($("route-image").parentElement);
+      if (state.autoSwitchedToScores) {
+        state.autoSwitchedToScores = false;
+        switchTabGroup("route-tabs", "data-route-tab", "route-panel-", "diagram");
+      }
+
+      show($("route-image-wrap"));
+      show($("route-legend"));
       const active = data.active_route;
 
-      // Populate route selector dropdown
+      // Populate route selector dropdown with concise labels
       const routeSel = $("route-select");
       routeSel.innerHTML = "";
       for (const opt of data.route_options || []) {
         const el = document.createElement("option");
         el.value = String(opt.route_idx);
-        el.textContent = opt.label;
+        el.textContent = opt.short_label || opt.label;
+        el.title = opt.label;
         if (opt.route_idx === data.route_idx) el.selected = true;
         routeSel.appendChild(el);
       }
@@ -403,7 +596,7 @@
 
       $("download-route-btn").href = `${active.image_url}&download=true`;
 
-      // Status & metadata badges
+      // Header status & vendor badges
       let statusCls = "status-unsolved";
       let statusText = "UNSOLVED (0 STEPS)";
       if (active.status === "solved") {
@@ -413,7 +606,20 @@
         statusCls = "status-partial";
         statusText = "PARTIALLY SOLVED";
       }
+      const statusBadge = $("route-status-badge");
+      statusBadge.className = `status-badge ${statusCls}`;
+      statusBadge.textContent = statusText;
+      show(statusBadge);
 
+      const vendorBadge = $("route-vendor-badge");
+      if (active.is_single_vendor) {
+        vendorBadge.textContent = `Single-vendor: ${active.stocks_all_building_blocks.join(", ")}`;
+        show(vendorBadge);
+      } else {
+        hide(vendorBadge);
+      }
+
+      // Detailed metadata lives inside the "Scores & Summary" tab
       const scoreText =
         active.state_score !== null ? active.state_score.toFixed(4) : "-";
       const availText =
@@ -451,7 +657,7 @@
       }
 
       $("route-image").src = active.image_url;
-      populateRouteTables(data.tables || {});
+      populateRouteTables(data.tables || {}, active.route_idx, data.row_idx, data.smiles);
       show($("route-content"));
     } catch (err) {
       hide($("route-loading"));
@@ -460,7 +666,13 @@
     }
   }
 
-  function populateRouteTables(tables) {
+  function populateRouteTables(tables, activeRouteIdx, rowIdx, smiles) {
+    const tabBadgeIds = new Set([
+      "precursors",
+      "reactions",
+      "stored_routes",
+      "json_schema",
+    ]);
     const tableIds = [
       "route_scores",
       "precursors",
@@ -474,11 +686,26 @@
       const countEl = $(`count-${key}`);
       if (countEl) {
         const n = payload && payload.rows ? payload.rows.length : 0;
-        countEl.textContent = `${n} row(s)`;
+        countEl.textContent = tabBadgeIds.has(key) ? String(n) : `${n} row(s)`;
       }
       const container = $(`table-${key}`);
       if (container) {
-        renderDataTable(container, payload);
+        if (key === "stored_routes") {
+          renderDataTable(container, payload, {
+            activeRouteIdx,
+            onRowClick: (row) => {
+              if (row.route_idx === undefined || row.route_idx === null) return;
+              loadRoute({
+                rowIdx: rowIdx !== undefined ? rowIdx : null,
+                smiles: rowIdx !== undefined && rowIdx !== null ? null : smiles,
+                routeIdx: Number(row.route_idx),
+                rank: state.selectedRank,
+              });
+            },
+          });
+        } else {
+          renderDataTable(container, payload);
+        }
       }
     }
   }
@@ -488,10 +715,41 @@
     const routeIdx = Number(sel.value);
     const rowIdx = sel.dataset.rowIdx !== "" ? Number(sel.dataset.rowIdx) : null;
     const smiles = sel.dataset.smiles || null;
-    loadRoute({ rowIdx, smiles, routeIdx });
+    loadRoute({ rowIdx, smiles, routeIdx, rank: state.selectedRank });
   });
 
   // ---- Global Statistics ----
+  function renderStatsKpis(data) {
+    const total = Number(data.total_targets || 0);
+    const solved = Number(data.solved_targets || 0);
+    const partial = Number(data.partially_solved_targets || 0);
+    const unsolved = Number(data.unsolved_targets || 0);
+    const pct = (n) => (total > 0 ? `${((100 * n) / total).toFixed(1)}%` : "0.0%");
+
+    $("stats-kpi-bar").innerHTML = `
+      <div class="kpi-card">
+        <span class="kpi-label">Total Targets</span>
+        <span class="kpi-value">${total.toLocaleString()}</span>
+        <span class="kpi-sub">${Number(data.batch_file_count || 0).toLocaleString()} JSON batch files</span>
+      </div>
+      <div class="kpi-card kpi-solved">
+        <span class="kpi-label">Fully Solved</span>
+        <span class="kpi-value">${solved.toLocaleString()}</span>
+        <span class="kpi-sub">${pct(solved)} of targets</span>
+      </div>
+      <div class="kpi-card kpi-partial">
+        <span class="kpi-label">Partially Solved</span>
+        <span class="kpi-value">${partial.toLocaleString()}</span>
+        <span class="kpi-sub">${pct(partial)} of targets</span>
+      </div>
+      <div class="kpi-card kpi-unsolved">
+        <span class="kpi-label">Unsolved</span>
+        <span class="kpi-value">${unsolved.toLocaleString()}</span>
+        <span class="kpi-sub">${pct(unsolved)} of targets</span>
+      </div>
+    `;
+  }
+
   async function loadGlobalStats() {
     if (!state.sessionId) return;
     show($("stats-loading"));
@@ -502,8 +760,13 @@
       const data = await apiJson(`/api/sessions/${state.sessionId}/stats`);
       hide($("stats-loading"));
 
+      $("badge-stats-count").textContent = data.total_targets.toLocaleString();
+      show($("badge-stats-count"));
+
       $("stats-summary-pill").textContent =
         `${data.total_targets.toLocaleString()} targets (${data.solved_targets.toLocaleString()} solved, ${data.partially_solved_targets.toLocaleString()} partial, ${data.unsolved_targets.toLocaleString()} unsolved)`;
+
+      renderStatsKpis(data);
 
       const plots = data.plots || {};
       if (plots.global_url) {
@@ -527,8 +790,10 @@
       if (plots.stock_url) {
         $("stock-stats-plot").src = plots.stock_url;
         show($("stock-plot-card"));
+        hide($("stock-empty-note"));
       } else {
         hide($("stock-plot-card"));
+        show($("stock-empty-note"));
       }
 
       const tables = data.tables || {};
@@ -597,11 +862,15 @@
           row.classList.add("active");
         }
         if (entry.type === "dir") {
-          const badge =
-            entry.json_count > 0
-              ? `<span class="muted">${entry.json_count} JSON files</span>`
-              : "<span class='muted'>dir</span>";
-          row.innerHTML = `<span>📁 ${escapeHtml(entry.name)}</span>${badge}`;
+          const badgeText =
+            entry.json_count > 0 ? `${entry.json_count} JSON files` : "dir";
+          row.innerHTML = `
+            <span class="fs-entry-main">
+              <span class="fs-entry-icon" aria-hidden="true">📁</span>
+              <span class="fs-entry-name">${escapeHtml(entry.name)}</span>
+            </span>
+            <span class="fs-entry-meta">${escapeHtml(badgeText)}</span>
+          `;
           row.addEventListener("click", () => {
             if (fsState.mode === "dir") {
               fsState.selectedPath = entry.path;
@@ -610,7 +879,14 @@
             loadFsDirectory(entry.path);
           });
         } else {
-          row.innerHTML = `<span>📄 ${escapeHtml(entry.name)}</span><span class="muted">${(entry.size_bytes / 1024).toFixed(1)} KB</span>`;
+          const sizeText = `${(entry.size_bytes / 1024).toFixed(1)} KB`;
+          row.innerHTML = `
+            <span class="fs-entry-main">
+              <span class="fs-entry-icon" aria-hidden="true">📄</span>
+              <span class="fs-entry-name">${escapeHtml(entry.name)}</span>
+            </span>
+            <span class="fs-entry-meta">${escapeHtml(sizeText)}</span>
+          `;
           row.addEventListener("click", () => {
             fsState.selectedPath = entry.path;
             for (const el of container.querySelectorAll(".fs-entry")) {
@@ -634,12 +910,14 @@
 
   function updateFsPreview() {
     if (fsState.mode === "dir") {
-      $("fs-selection-preview").textContent = `Directory: ${fsState.selectedPath || fsState.currentPath}`;
+      $("fs-selection-label").textContent = "Selected directory";
+      $("fs-selection-preview").textContent = fsState.selectedPath || fsState.currentPath || "-";
       $("fs-choose-btn").disabled = false;
     } else {
       const ok = fsState.selectedPath && fsState.selectedPath.toLowerCase().endsWith(".csv");
+      $("fs-selection-label").textContent = "Selected CSV file";
       $("fs-selection-preview").textContent = ok
-        ? `File: ${fsState.selectedPath}`
+        ? fsState.selectedPath
         : "Click a .csv file to select";
       $("fs-choose-btn").disabled = !ok;
     }
@@ -649,10 +927,12 @@
     if (fsState.mode === "csv") {
       if (!fsState.selectedPath) return;
       $("csv-path").value = fsState.selectedPath;
+      syncPathInputDisplay($("csv-path"));
       hide($("fs-modal"));
       suggestOutputDir(fsState.selectedPath);
     } else {
       $("azf-dir").value = fsState.selectedPath || fsState.currentPath;
+      syncPathInputDisplay($("azf-dir"));
       hide($("fs-modal"));
     }
   }
@@ -666,5 +946,29 @@
   $("fs-cancel-btn").addEventListener("click", () => hide($("fs-modal")));
   $("fs-close-btn").addEventListener("click", () => hide($("fs-modal")));
   $("fs-modal-backdrop").addEventListener("click", () => hide($("fs-modal")));
-  $("csv-path").addEventListener("blur", () => suggestOutputDir($("csv-path").value));
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !$("fs-modal").classList.contains("hidden")) {
+      hide($("fs-modal"));
+    }
+  });
+
+  $("csv-path").addEventListener("blur", () => {
+    syncPathInputDisplay($("csv-path"));
+    suggestOutputDir($("csv-path").value);
+  });
+  $("csv-path").addEventListener("change", () => syncPathInputDisplay($("csv-path")));
+  $("azf-dir").addEventListener("blur", () => syncPathInputDisplay($("azf-dir")));
+  $("azf-dir").addEventListener("change", () => syncPathInputDisplay($("azf-dir")));
+
+  // ---- Initialize Tab Groups & Initial Input Display ----
+  initTabGroup("workspace-tabs", "data-workspace-tab", "workspace-panel-");
+  initTabGroup("route-tabs", "data-route-tab", "route-panel-");
+  initTabGroup("stats-tabs", "data-stats-tab", "stats-panel-");
+  initTabGroup("stats-table-tabs", "data-stats-table-tab", "stats-table-panel-");
+
+  syncPathInputDisplay($("csv-path"));
+  syncPathInputDisplay($("azf-dir"));
+  if ($("csv-path").value.trim() && !$("azf-dir").value.trim()) {
+    suggestOutputDir($("csv-path").value);
+  }
 })();
