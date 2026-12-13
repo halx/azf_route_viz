@@ -18,6 +18,7 @@ from azf_route_utils import (
     LiveRouteExplorer,
     canonicalize_smiles,
     classify_route_status,
+    classify_target_status,
     collect_global_statistics,
     extract_precursors_table,
     extract_reactions_table,
@@ -562,6 +563,15 @@ def test_partial_route_classification_and_default_selection(tmp_path: Path) -> N
     assert classify_route_status(solved) == "solved"
     assert classify_route_status(partial) == "partially solved"
     assert classify_route_status(unsolved_root) == "unsolved (0 steps)"
+
+    assert classify_target_status({"is_solved": True, "trees": [unsolved_root]}) == "solved"
+    assert classify_target_status({"is_solved": False, "trees": [unsolved_root, solved]}) == "solved"
+    assert (
+        classify_target_status({"is_solved": False, "trees": [unsolved_root, partial]})
+        == "partially solved"
+    )
+    assert classify_target_status({"is_solved": False, "trees": [unsolved_root]}) == "unsolved"
+    assert classify_target_status({"is_solved": False, "trees": []}) == "unsolved"
 
     # When tree 0 is 0-step root and tree 1 is a partial route, default selects tree 1
     assert select_default_route_idx([unsolved_root, partial]) == 1

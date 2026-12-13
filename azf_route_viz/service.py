@@ -20,6 +20,7 @@ from azf_route_viz.core import (
     RouteLookupResult,
     _build_stock_highlight_html,
     classify_route_status,
+    classify_target_status,
     collect_global_statistics,
     count_json_files,
     dataframe_to_table_payload,
@@ -251,6 +252,7 @@ class DatasetSession:
     tooltip_columns: list[str]
     stats_future: Future[StatsBundle]
     svg_cache: dict[str, str] = field(default_factory=dict)
+    route_status_cache: dict[tuple[str, Optional[int]], str] = field(default_factory=dict)
     route_png_cache: dict[tuple[str, int, str, str], bytes] = field(default_factory=dict)
     cache_lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -455,6 +457,32 @@ class SessionStore:
             session.svg_cache[smiles] = svg
         return svg
 
+    def _get_or_resolve_route_status(
+        self,
+        session: DatasetSession,
+        smiles: str,
+        step_hint: Optional[int],
+    ) -> str:
+        cache_key = (smiles, step_hint)
+        with session.cache_lock:
+            cached = session.route_status_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        try:
+            result = session.azf_index.find(smiles, step_hint=step_hint)
+        except (json.JSONDecodeError, OSError, EOFError, ValueError) as exc:
+            raise ServiceError(
+                422,
+                "corrupt_json",
+                f"Failed to read AiZynthFinder JSON during lookup: {exc}",
+            ) from exc
+
+        status = "unsolved" if result is None else classify_target_status(result.record)
+        with session.cache_lock:
+            session.route_status_cache[cache_key] = status
+        return status
+
     def get_molecules(
         self,
         session_id: str,
@@ -507,6 +535,12 @@ class SessionStore:
         items: list[dict[str, Any]] = []
         for _, row in page_df.iterrows():
             smi = str(row["SMILES"]).strip()
+            step_hint = (
+                int(row["step"])
+                if ("step" in row.index and pd.notna(row["step"]))
+                else None
+            )
+            route_status = self._get_or_resolve_route_status(session, smi, step_hint)
             svg = self._get_or_render_svg(session, smi)
             fields_map = {
                 col: _format_card_value(col, row[col])
@@ -523,6 +557,7 @@ class SessionStore:
                     "row_idx": int(row["_row_idx"]),
                     "rank": int(row["Rank"]) if "Rank" in row.index else int(row["_row_idx"]) + 1,
                     "smiles": smi,
+                    "route_status": route_status,
                     "svg": svg,
                     "fields": fields_map,
                     "tooltip": tooltip_map,

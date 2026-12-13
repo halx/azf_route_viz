@@ -18,6 +18,7 @@ from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field, field_validator
 
 from azf_route_viz.core import render_molecule_svg
+from azf_route_viz.version import __version__
 from azf_route_viz.service import (
     MAX_TOP_N,
     ServiceError,
@@ -89,7 +90,7 @@ def create_app(
 
     application = FastAPI(
         title="AiZynthFinder Route Visualizer",
-        version="0.1.0",
+        version=__version__,
         description="Interactive FastAPI route visualizer and global statistics service for REINVENT + AiZynthFinder.",
         lifespan=lifespan,
     )
@@ -134,6 +135,7 @@ def create_app(
                 "max_top_n": MAX_TOP_N,
                 "allowed_root": str(root_path) if root_path is not None else "",
                 "asset_version": _static_asset_version(),
+                "app_version": __version__,
             },
             headers={"Cache-Control": "no-store"},
         )
@@ -142,6 +144,7 @@ def create_app(
     def health() -> dict[str, Any]:
         return {
             "status": "ok",
+            "version": __version__,
             "allowed_root": str(root_path) if root_path is not None else None,
             "max_top_n": MAX_TOP_N,
         }

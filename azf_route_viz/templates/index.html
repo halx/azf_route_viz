@@ -3,14 +3,17 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>AiZynthFinder Route Visualizer</title>
+  <title>AiZynthFinder Route Visualizer v{{ app_version }}</title>
   <link rel="stylesheet" href="/static/styles.css?v={{ asset_version }}" />
 </head>
 <body>
   <header class="app-header">
     <div class="header-inner">
       <div class="header-brand">
-        <h1>AiZynthFinder Route Visualizer</h1>
+        <h1>
+          <span>AiZynthFinder Route Visualizer</span>
+          <span class="version-badge" id="app-version">v{{ app_version }}</span>
+        </h1>
         <p class="subtitle">REINVENT top-molecule explorer, retrosynthesis route viewer, and batch statistics</p>
       </div>
       <div class="header-right">
@@ -204,6 +207,18 @@
                   placeholder="Paste any SMILES string (even outside Top N)…"
                 />
                 <button type="button" class="btn btn-secondary btn-sm" id="manual-smiles-btn">Look Up</button>
+              </div>
+
+              <div class="mol-status-legend" aria-label="Molecule route status legend">
+                <span class="legend-item">
+                  <span class="legend-dot legend-dot-solved"></span>Solved
+                </span>
+                <span class="legend-item">
+                  <span class="legend-dot legend-dot-partial"></span>Partial only
+                </span>
+                <span class="legend-item">
+                  <span class="legend-dot legend-dot-unsolved"></span>No route
+                </span>
               </div>
 
               <div id="molecules-grid" class="mol-grid" role="radiogroup" aria-label="Top molecules"></div>

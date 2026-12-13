@@ -352,13 +352,26 @@
     for (const item of data.items) {
       const card = document.createElement("div");
       const isSelected = state.selectedRowIdx === item.row_idx;
-      card.className = `mol-card${isSelected ? " selected" : ""}`;
+      const routeStatus = item.route_status || "unsolved";
+      let statusClass = "mol-status-unsolved";
+      let statusTitle = "No route found";
+      if (routeStatus === "solved") {
+        statusClass = "mol-status-solved";
+        statusTitle = "Solved route";
+      } else if (routeStatus === "partially solved") {
+        statusClass = "mol-status-partial";
+        statusTitle = "Partial route only";
+      }
+
+      card.className = `mol-card ${statusClass}${isSelected ? " selected" : ""}`;
+      card.dataset.routeStatus = routeStatus;
       card.setAttribute("role", "radio");
       card.setAttribute("aria-checked", isSelected ? "true" : "false");
 
-      const tooltipLines = Object.entries(item.tooltip || {}).map(
-        ([k, v]) => `${k}: ${v}`
-      );
+      const tooltipLines = [
+        `Route status: ${statusTitle}`,
+        ...Object.entries(item.tooltip || {}).map(([k, v]) => `${k}: ${v}`),
+      ];
       card.title = tooltipLines.join("\n");
 
       const rawFields = item.fields || {};

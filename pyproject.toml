@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "azf-route-viz"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Interactive Jupyter notebook and FastAPI web service for visualizing AiZynthFinder synthesis routes from REINVENT runs"
 readme = "README.md"
 license = "Apache-2.0"
@@ -45,6 +45,9 @@ py-modules = ["azf_route_utils"]
 
 [tool.setuptools.package-data]
 azf_route_viz = ["templates/*", "static/*"]
+
+[tool.setuptools.dynamic]
+version = {attr = "azf_route_viz.version.__version__"}
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

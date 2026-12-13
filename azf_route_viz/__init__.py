@@ -10,6 +10,7 @@ from azf_route_viz.core import (
     RouteLookupResult,
     canonicalize_smiles,
     classify_route_status,
+    classify_target_status,
     collect_global_statistics,
     count_json_files,
     dataframe_to_table_payload,
@@ -36,8 +37,10 @@ from azf_route_viz.core import (
     summarize_stock_statistics,
     summarize_target_record,
 )
+from azf_route_viz.version import __version__
 
 __all__ = [
+    "__version__",
     "AiZynthOutputIndex",
     "DEFAULT_IN_STOCK_COLORS",
     "RESOLUTION_LABELS",
@@ -47,6 +50,7 @@ __all__ = [
     "STATUS_ORDER",
     "canonicalize_smiles",
     "classify_route_status",
+    "classify_target_status",
     "collect_global_statistics",
     "count_json_files",
     "dataframe_to_table_payload",

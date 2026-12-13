@@ -11,7 +11,9 @@ import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
 
+import azf_route_viz
 from azf_route_viz.api import create_app
+from azf_route_viz.version import __version__
 
 SAMPLE_CSV = Path(
     "/home/halx/projects/AstraTX/covalent/Z32386228/R1/run13/stage1_1.csv"
@@ -270,16 +272,24 @@ def _create_sample_run(root: Path) -> tuple[Path, Path]:
 
 
 def test_ui_html_and_folded_tables(tmp_path: Path) -> None:
+    assert __version__ == "0.1.0"
+    assert azf_route_viz.__version__ == __version__
+
     app = create_app(allowed_root=tmp_path)
+    assert app.version == __version__
     with TestClient(app) as client:
         health = client.get("/api/health")
         assert health.status_code == 200
         assert health.json()["status"] == "ok"
+        assert health.json()["version"] == __version__
 
         resp = client.get("/")
         assert resp.status_code == 200
         assert resp.headers.get("cache-control") == "no-store"
         html = resp.text
+
+        assert f"<title>AiZynthFinder Route Visualizer v{__version__}</title>" in html
+        assert f'id="app-version">v{__version__}</span>' in html
 
         # Browser-style workspace tablist: Dataset active initially; Explorer & Stats hidden
         assert 'id="workspace-tabs"' in html
@@ -340,6 +350,7 @@ def test_ui_html_and_folded_tables(tmp_path: Path) -> None:
         assert 'class="fs-selection-box"' in html
         assert 'id="fs-selection-preview"' in html
 
+        assert 'class="mol-status-legend"' in html
         assert 'id="route-scores-bar"' in html
         assert 'id="table-route_scores"' in html
         assert 'id="resolution-stats-plot"' in html
@@ -355,6 +366,9 @@ def test_ui_html_and_folded_tables(tmp_path: Path) -> None:
         assert "overflow-wrap: anywhere" in css_resp.text
         assert "flex-shrink: 0" in css_resp.text
         assert ".browser-tab.active" in css_resp.text
+        assert ".mol-status-solved" in css_resp.text
+        assert ".mol-status-partial" in css_resp.text
+        assert ".mol-status-unsolved" in css_resp.text
 
         js_resp = client.get(js_match.group(0))
         assert js_resp.status_code == 200
@@ -365,6 +379,8 @@ def test_ui_html_and_folded_tables(tmp_path: Path) -> None:
         assert "table-batch_summary" in js_resp.text
         assert "switchTabGroup" in js_resp.text
         assert "syncPathInputDisplay" in js_resp.text
+        assert "mol-status-solved" in js_resp.text
+        assert "route_status" in js_resp.text
 
 
 def test_filesystem_browser_sibling_detection_and_root_confinement(tmp_path: Path) -> None:
@@ -428,7 +444,18 @@ def test_session_molecules_route_and_eager_stats_workflow(tmp_path: Path) -> Non
         assert mol_data["total_pages"] == 2
         assert len(mol_data["items"]) == 2
         assert mol_data["items"][0]["smiles"] == "CC(=O)Nc1ccccc1"
+        assert mol_data["items"][0]["route_status"] == "solved"
+        assert mol_data["items"][1]["route_status"] == "partially solved"
         assert "<svg" in mol_data["items"][0]["svg"]
+
+        mol_page2 = client.get(
+            f"/api/sessions/{sid}/molecules", params={"page": 2, "page_size": 2}
+        )
+        assert mol_page2.status_code == 200
+        assert [it["route_status"] for it in mol_page2.json()["items"]] == [
+            "unsolved",
+            "unsolved",
+        ]
 
         # Search filter preserves original row_idx
         search_resp = client.get(

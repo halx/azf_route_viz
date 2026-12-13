@@ -507,6 +507,21 @@ def classify_route_status(tree_dict: dict[str, Any]) -> str:
     return "unsolved (0 steps)"
 
 
+def classify_target_status(record: dict[str, Any]) -> str:
+    """Classify a target record as ``'solved'``, ``'partially solved'``, or ``'unsolved'``."""
+    if bool(record.get("is_solved", False)):
+        return "solved"
+    trees = record.get("trees") or []
+    has_partial = False
+    for tree in trees:
+        tree_status = classify_route_status(tree)
+        if tree_status == "solved":
+            return "solved"
+        if tree_status == "partially solved":
+            has_partial = True
+    return "partially solved" if has_partial else "unsolved"
+
+
 def select_default_route_idx(trees: list[dict[str, Any]]) -> int:
     """Choose the best default route index to display.
 
@@ -874,7 +889,7 @@ def collect_global_statistics(
                 rep_stocks_all_bb = stock_usage["all_building_blocks"]
                 rep_stocks_all_in_stock_bb = stock_usage["all_in_stock_building_blocks"]
 
-            if is_solved:
+            if is_solved or n_stored_solved > 0:
                 status = "solved"
             elif n_stored_partial > 0:
                 status = "partially solved"
