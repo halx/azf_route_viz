@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 
 import azf_route_viz
 from azf_route_viz.api import create_app
+from azf_route_viz.service import REACTION_DISPLAY_COLS
 from azf_route_viz.version import __version__
 
 SAMPLE_CSV = Path(
@@ -272,7 +273,7 @@ def _create_sample_run(root: Path) -> tuple[Path, Path]:
 
 
 def test_ui_html_and_folded_tables(tmp_path: Path) -> None:
-    assert __version__ == "0.1.0"
+    assert __version__ == "0.2.0"
     assert azf_route_viz.__version__ == __version__
 
     app = create_app(allowed_root=tmp_path)
@@ -355,6 +356,8 @@ def test_ui_html_and_folded_tables(tmp_path: Path) -> None:
         assert 'id="table-route_scores"' in html
         assert 'id="resolution-stats-plot"' in html
         assert 'id="table-batch_summary"' in html
+        assert 'id="col-help-popover"' in html
+        assert "legend-dot-rxn" in html
 
         css_match = re.search(r"/static/styles\.css\?v=([0-9a-f]{12})", html)
         js_match = re.search(r"/static/app\.js\?v=([0-9a-f]{12})", html)
@@ -369,6 +372,9 @@ def test_ui_html_and_folded_tables(tmp_path: Path) -> None:
         assert ".mol-status-solved" in css_resp.text
         assert ".mol-status-partial" in css_resp.text
         assert ".mol-status-unsolved" in css_resp.text
+        assert ".col-help-trigger" in css_resp.text
+        assert ".col-help-popover" in css_resp.text
+        assert ".legend-dot-rxn" in css_resp.text
 
         js_resp = client.get(js_match.group(0))
         assert js_resp.status_code == 200
@@ -381,6 +387,11 @@ def test_ui_html_and_folded_tables(tmp_path: Path) -> None:
         assert "syncPathInputDisplay" in js_resp.text
         assert "mol-status-solved" in js_resp.text
         assert "route_status" in js_resp.text
+        assert "REACTION_HEADER_HELP" in js_resp.text
+        assert "col-help-trigger" in js_resp.text
+        assert "showColHelpPopover" in js_resp.text
+        for col in REACTION_DISPLAY_COLS:
+            assert col in js_resp.text
 
 
 def test_filesystem_browser_sibling_detection_and_root_confinement(tmp_path: Path) -> None:

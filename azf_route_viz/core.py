@@ -6,6 +6,7 @@ shared cleanly by both the Jupytext notebook layer and the FastAPI web service.
 
 from __future__ import annotations
 
+import functools
 import gzip
 import html
 import io
@@ -20,7 +21,7 @@ from typing import Any, Optional
 
 import numpy as np
 import pandas as pd
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 from rdkit import Chem
 
 DEFAULT_IN_STOCK_COLORS: dict[bool, str] = {True: "green", False: "orange"}
@@ -797,10 +798,60 @@ def extract_reactions_table(tree_dict: dict[str, Any]) -> pd.DataFrame:
     return pd.DataFrame(rxn_rows)
 
 
+@functools.lru_cache(maxsize=4)
+def _load_route_annotation_font(size: int = 20) -> ImageFont.ImageFont:
+    """Load a crisp TrueType font for route diagram annotations, with fallback."""
+    try:
+        import matplotlib
+
+        font_path = Path(matplotlib.get_data_path()) / "fonts" / "ttf" / "DejaVuSans.ttf"
+        if font_path.is_file():
+            return ImageFont.truetype(str(font_path), size=size)
+    except Exception:
+        pass
+    try:
+        return ImageFont.truetype("DejaVuSans.ttf", size=size)
+    except Exception:
+        return ImageFont.load_default()
+
+
+def _format_reaction_annotation_lines(
+    metadata: Optional[dict[str, Any]],
+) -> tuple[Optional[str], Optional[str]]:
+    """Format ``policy_probability`` (2 decimals) and ``library_occurence`` for diagram labels."""
+    if not isinstance(metadata, dict):
+        return None, None
+
+    prob_label: Optional[str] = None
+    prob_raw = metadata.get("policy_probability")
+    if prob_raw is not None and not isinstance(prob_raw, bool):
+        try:
+            prob_val = float(prob_raw)
+        except (TypeError, ValueError):
+            prob_val = math.nan
+        if math.isfinite(prob_val):
+            prob_label = f"p={prob_val:.2f}"
+
+    occ_label: Optional[str] = None
+    occ_raw = metadata.get("library_occurence")
+    if occ_raw is not None and not isinstance(occ_raw, bool):
+        try:
+            occ_val = float(occ_raw)
+            if math.isfinite(occ_val):
+                occ_label = f"n={int(round(occ_val))}"
+        except (TypeError, ValueError):
+            text = str(occ_raw).strip()
+            if text:
+                occ_label = f"n={text}"
+
+    return prob_label, occ_label
+
+
 def render_route_image(
     tree_dict: dict[str, Any],
     in_stock_colors: Optional[dict[bool, str]] = None,
     show_all: bool = True,
+    annotate_reactions: bool = True,
 ) -> Image.Image:
     """Render an AiZynthFinder route dictionary to a PIL Image via ``ReactionTree``."""
     # Lazy import avoids upfront load cost until rendering is requested, and
@@ -813,7 +864,184 @@ def render_route_image(
         else dict(in_stock_colors)
     )
     rtree = ReactionTree.from_dict(tree_dict)
-    return rtree.to_image(in_stock_colors=colors, show_all=show_all)
+    if not annotate_reactions:
+        return rtree.to_image(in_stock_colors=colors, show_all=show_all)
+
+    from rxnutils.routes.image import RouteImageFactory
+
+    route_dict = rtree.to_dict()
+    annotation_font = _load_route_annotation_font(20)
+    measure_draw = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+
+    max_label_width = 0
+
+    def _scan_labels(node: dict[str, Any]) -> None:
+        nonlocal max_label_width
+        if node.get("type") == "reaction":
+            prob_label, occ_label = _format_reaction_annotation_lines(
+                node.get("metadata")
+            )
+            for label in (prob_label, occ_label):
+                if label:
+                    bb = measure_draw.textbbox((0, 0), label, font=annotation_font)
+                    max_label_width = max(max_label_width, int(bb[2] - bb[0]))
+        for ch in node.get("children") or []:
+            _scan_labels(ch)
+
+    _scan_labels(route_dict)
+
+    class _AnnotatedRouteImageFactory(RouteImageFactory):
+        """RouteImageFactory subclass that draws reaction metadata next to disconnection nodes."""
+
+        def __init__(self) -> None:
+            margin = 100
+            self._annotation_font = annotation_font
+            self._left_gap = margin // 2
+            self._circle_text_gap = 12
+            right_gap = (
+                max(margin - self._left_gap, self._circle_text_gap + max_label_width + 12)
+                if max_label_width > 0
+                else (margin - self._left_gap)
+            )
+            self._x_margin = self._left_gap + right_gap
+            super().__init__(
+                route_dict,
+                in_stock_colors=colors,
+                show_all=show_all,
+                margin=margin,
+            )
+
+        def _extract_mol_tree(self, node: dict[str, Any]) -> dict[str, Any]:
+            mol_node: dict[str, Any] = {
+                "smiles": node["smiles"],
+                "image": self._image_lookup[node["smiles"]],
+            }
+            rxn_children = node.get("children") or []
+            if rxn_children:
+                rxn_node = rxn_children[0]
+                mol_node["reaction_metadata"] = rxn_node.get("metadata") or {}
+                mol_node["children"] = [
+                    self._extract_mol_tree(grandchild)
+                    for grandchild in (rxn_node.get("children") or [])
+                    if not (grandchild.get("hide", False) and not self.show_all)
+                ]
+            return mol_node
+
+        def _add_effective_size(self, mol_node: dict[str, Any]) -> None:
+            children = mol_node.get("children", [])
+            for child in children:
+                self._add_effective_size(child)
+            if children:
+                mol_node["eff_height"] = sum(
+                    child["eff_height"] for child in children
+                ) + self.margin * (len(children) - 1)
+                mol_node["eff_width"] = (
+                    max(child["eff_width"] for child in children)
+                    + mol_node["image"].size[0]
+                    + self._x_margin
+                )
+            else:
+                mol_node["eff_height"] = mol_node["image"].size[1]
+                mol_node["eff_width"] = mol_node["image"].size[0] + self._x_margin
+
+        def _add_pos(self, mol_node: dict[str, Any], pos: tuple[int, int]) -> None:
+            mol_node["left"] = pos[0]
+            mol_node["top"] = pos[1]
+            children = mol_node.get("children")
+            if not children:
+                return
+
+            mid_y = pos[1] + int(mol_node["image"].height * 0.5)
+            children_height = sum(
+                child["eff_height"] for child in children
+            ) + self.margin * (len(children) - 1)
+            children_leftmost = min(
+                pos[0] - self._x_margin - child["image"].width for child in children
+            )
+            child_y = mid_y - int(children_height * 0.5)
+            child_ys = []
+            for child in children:
+                y_adjust = int((child["eff_height"] - child["image"].height) * 0.5)
+                child_ys.append(child_y + y_adjust)
+                child_y += self.margin + child["eff_height"]
+
+            for idx, (child, child_y0) in enumerate(zip(children, child_ys)):
+                child_x = children_leftmost
+                resolved_child_y = child_y0
+                if not child.get("children") and idx == 0 and len(children) > 1:
+                    resolved_child_y = (
+                        child_ys[idx + 1] - self.margin - child["image"].height
+                    )
+                elif not child.get("children") and idx > 0:
+                    resolved_child_y = (
+                        child_ys[idx - 1]
+                        + self.margin
+                        + children[idx - 1]["image"].height
+                    )
+                self._add_pos(child, (child_x, resolved_child_y))
+
+        def _make_image(self, mol_node: dict[str, Any]) -> None:
+            self.image.paste(
+                mol_node["image"], (mol_node["left"], mol_node["top"])
+            )
+            children = mol_node.get("children")
+            if not children:
+                return
+
+            children_right = max(
+                child["left"] + child["image"].width for child in children
+            )
+            mid_x = children_right + self._left_gap
+            mid_y = mol_node["top"] + int(mol_node["image"].height * 0.5)
+
+            self._draw.line((mol_node["left"], mid_y, mid_x, mid_y), fill="black")
+            for child in children:
+                self._make_image(child)
+                child_mid_y = child["top"] + int(0.5 * child["image"].height)
+                self._draw.line(
+                    (
+                        mid_x,
+                        mid_y,
+                        mid_x,
+                        child_mid_y,
+                        child["left"] + child["image"].width,
+                        child_mid_y,
+                    ),
+                    fill="black",
+                )
+            self._draw.ellipse(
+                (mid_x - 8, mid_y - 8, mid_x + 8, mid_y + 8),
+                fill="black",
+                outline="black",
+            )
+
+            prob_label, occ_label = _format_reaction_annotation_lines(
+                mol_node.get("reaction_metadata")
+            )
+            text_x = mid_x + self._circle_text_gap
+            if prob_label:
+                bb = self._draw.textbbox(
+                    (0, 0), prob_label, font=self._annotation_font
+                )
+                self._draw.text(
+                    (text_x - bb[0], mid_y - 5 - bb[3]),
+                    prob_label,
+                    fill="#0f172a",
+                    font=self._annotation_font,
+                )
+            if occ_label:
+                bb = self._draw.textbbox(
+                    (0, 0), occ_label, font=self._annotation_font
+                )
+                self._draw.text(
+                    (text_x - bb[0], mid_y + 5 - bb[1]),
+                    occ_label,
+                    fill="#334155",
+                    font=self._annotation_font,
+                )
+
+    factory = _AnnotatedRouteImageFactory()
+    return factory.image
 
 
 # ---------------------------------------------------------------------------

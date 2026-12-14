@@ -10,8 +10,9 @@ from pathlib import Path
 import jupytext
 import pandas as pd
 import pytest
-from PIL import Image
+from PIL import Image, ImageChops
 
+from azf_route_viz.core import _format_reaction_annotation_lines
 from azf_route_utils import (
     AiZynthOutputIndex,
     InputPathSelector,
@@ -391,6 +392,42 @@ def test_metadata_extractors_and_rendering(tmp_path: Path) -> None:
     img = render_route_image(res.trees[0])
     assert isinstance(img, Image.Image)
     assert img.width > 0 and img.height > 0
+
+
+def test_reaction_diagram_annotation_formatting_and_rendering() -> None:
+    assert _format_reaction_annotation_lines(
+        {"policy_probability": 0.700600028, "library_occurence": 15277}
+    ) == ("p=0.70", "n=15277")
+    assert _format_reaction_annotation_lines(
+        {"policy_probability": 0.0647, "library_occurence": 43.0}
+    ) == ("p=0.06", "n=43")
+    assert _format_reaction_annotation_lines(
+        {"policy_probability": None, "library_occurence": None}
+    ) == (None, None)
+    assert _format_reaction_annotation_lines(
+        {"policy_probability": float("nan"), "library_occurence": True}
+    ) == (None, None)
+    assert _format_reaction_annotation_lines(
+        {"policy_probability": False, "library_occurence": "  "}
+    ) == (None, None)
+    assert _format_reaction_annotation_lines(None) == (None, None)
+
+    solved = _sample_solved_tree()
+    solved["children"][0]["metadata"]["policy_probability"] = 0.700600028
+    solved["children"][0]["metadata"]["library_occurence"] = 15277
+
+    img_plain = render_route_image(solved, annotate_reactions=False)
+    img_annot = render_route_image(solved, annotate_reactions=True)
+    assert isinstance(img_plain, Image.Image)
+    assert isinstance(img_annot, Image.Image)
+    assert img_annot.width > img_plain.width
+
+    solved_no_meta = _sample_solved_tree()
+    solved_no_meta["children"][0]["metadata"] = {}
+    img_no_meta_plain = render_route_image(solved_no_meta, annotate_reactions=False)
+    img_no_meta_annot = render_route_image(solved_no_meta, annotate_reactions=True)
+    assert img_no_meta_annot.size == img_no_meta_plain.size
+    assert ImageChops.difference(img_no_meta_plain, img_no_meta_annot).getbbox() is None
 
 
 def test_extract_route_scores_all_fields() -> None:

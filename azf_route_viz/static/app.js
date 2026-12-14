@@ -23,6 +23,20 @@
     selectedPath: "",
   };
 
+  const REACTION_HEADER_HELP = {
+    step: "1-based index of this reaction step in the route (depth-first order from the target molecule).",
+    depth: "Retrosynthetic distance from the target molecule (1 = final synthetic step producing the target).",
+    classification: "Reaction class code and name assigned to this step (e.g., NameRxn classification), when available.",
+    policy_name: "Name of the AiZynthFinder expansion policy model that proposed this disconnection (e.g., uspto).",
+    policy_probability: "Probability (0–1, rounded to 4 decimals) assigned by the expansion policy model to applying this reaction template to the product.",
+    policy_probability_rank: "0-based rank of this template among the expansion policy's candidate predictions for the product (0 = highest probability).",
+    library_occurence: "Number of reaction examples in the training/template library matching this template (higher = more precedented).",
+    template_code: "Unique row identifier of this reaction template in AiZynthFinder's template library file.",
+    template: "Retrosynthetic reaction SMARTS template applied to disconnect the product into reactants.",
+    product_smiles: "SMILES of the product molecule disconnected at this retrosynthetic step.",
+    reactants_smiles: "Dot-separated SMILES of the precursor/reactant molecules produced by this step.",
+  };
+
   const $ = (id) => document.getElementById(id);
 
   function show(el) {
@@ -142,6 +156,46 @@
     });
   }
 
+  function showColHelpPopover(triggerEl) {
+    const col = triggerEl.dataset.helpCol;
+    const helpText = triggerEl.dataset.helpText;
+    if (!col || !helpText) return;
+    const popover = $("col-help-popover");
+    if (!popover) return;
+
+    popover.innerHTML = `<span class="col-help-popover-title">${escapeHtml(col)}</span><span>${escapeHtml(helpText)}</span>`;
+    popover.classList.remove("hidden");
+    popover.setAttribute("aria-hidden", "false");
+
+    const triggerRect = triggerEl.getBoundingClientRect();
+    const popRect = popover.getBoundingClientRect();
+    const pad = 8;
+
+    const maxLeft = Math.max(pad, window.innerWidth - popRect.width - pad);
+    const left = Math.min(
+      Math.max(pad, triggerRect.left + triggerRect.width / 2 - popRect.width / 2),
+      maxLeft
+    );
+
+    let top = triggerRect.top - popRect.height - pad;
+    if (top < pad) {
+      top = Math.min(
+        triggerRect.bottom + pad,
+        Math.max(pad, window.innerHeight - popRect.height - pad)
+      );
+    }
+
+    popover.style.left = `${Math.round(left)}px`;
+    popover.style.top = `${Math.round(top)}px`;
+  }
+
+  function hideColHelpPopover() {
+    const popover = $("col-help-popover");
+    if (!popover) return;
+    popover.classList.add("hidden");
+    popover.setAttribute("aria-hidden", "true");
+  }
+
   function renderDataTable(container, payload, options = {}) {
     if (!payload || !payload.columns || payload.columns.length === 0) {
       container.innerHTML = "<p class='muted'><em>No rows available.</em></p>";
@@ -159,10 +213,15 @@
         ? Number(options.activeRouteIdx)
         : null;
     const onRowClick = typeof options.onRowClick === "function" ? options.onRowClick : null;
+    const headerHelp = options.headerHelp || null;
 
     let html = "<table class='data-table'><thead><tr>";
     for (const col of payload.columns) {
-      html += `<th>${escapeHtml(col)}</th>`;
+      if (headerHelp && Object.prototype.hasOwnProperty.call(headerHelp, col)) {
+        html += `<th><span class="th-label"><span>${escapeHtml(col)}</span><button type="button" class="col-help-trigger" data-help-col="${escapeHtml(col)}" data-help-text="${escapeHtml(headerHelp[col])}" aria-label="Help for ${escapeHtml(col)}" aria-describedby="col-help-popover">?</button></span></th>`;
+      } else {
+        html += `<th>${escapeHtml(col)}</th>`;
+      }
     }
     html += "</tr></thead><tbody>";
 
@@ -200,6 +259,15 @@
     });
     html += "</tbody></table>";
     container.innerHTML = html;
+
+    if (headerHelp) {
+      container.querySelectorAll(".col-help-trigger").forEach((btn) => {
+        btn.addEventListener("mouseenter", () => showColHelpPopover(btn));
+        btn.addEventListener("focus", () => showColHelpPopover(btn));
+        btn.addEventListener("mouseleave", hideColHelpPopover);
+        btn.addEventListener("blur", hideColHelpPopover);
+      });
+    }
 
     if (onRowClick) {
       const trs = container.querySelectorAll("tbody tr");
@@ -680,6 +748,7 @@
   }
 
   function populateRouteTables(tables, activeRouteIdx, rowIdx, smiles) {
+    hideColHelpPopover();
     const tabBadgeIds = new Set([
       "precursors",
       "reactions",
@@ -716,6 +785,8 @@
               });
             },
           });
+        } else if (key === "reactions") {
+          renderDataTable(container, payload, { headerHelp: REACTION_HEADER_HELP });
         } else {
           renderDataTable(container, payload);
         }
@@ -960,10 +1031,15 @@
   $("fs-close-btn").addEventListener("click", () => hide($("fs-modal")));
   $("fs-modal-backdrop").addEventListener("click", () => hide($("fs-modal")));
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && !$("fs-modal").classList.contains("hidden")) {
-      hide($("fs-modal"));
+    if (e.key === "Escape") {
+      hideColHelpPopover();
+      if (!$("fs-modal").classList.contains("hidden")) {
+        hide($("fs-modal"));
+      }
     }
   });
+  window.addEventListener("scroll", hideColHelpPopover, true);
+  window.addEventListener("resize", hideColHelpPopover);
 
   $("csv-path").addEventListener("blur", () => {
     syncPathInputDisplay($("csv-path"));

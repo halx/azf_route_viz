@@ -19,6 +19,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+## [0.2.0] - 2026-12-14
+
+### Added
+- Hoverable `?` column help popovers for all headers in the Web GUI **Reaction Steps** tab (`step`, `depth`, `classification`, `policy_name`, `policy_probability`, `policy_probability_rank`, `library_occurence`, `template_code`, `template`, `product_smiles`, and `reactants_smiles`) using a viewport-clamped floating tooltip that avoids clipping inside scrollable tables.
+- Route diagram reaction-node annotations in `render_route_image()` displaying 2-decimal `policy_probability` (`p=..`) and `library_occurence` (`n=..`) directly next to each black filled disconnection circle, with dynamic horizontal spacing and an updated Web GUI diagram legend.
+
 ## [0.1.0] - 2026-12-13
 
 ### Added
@@ -29,5 +35,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - FastAPI web service and `azf-route-viz` CLI featuring browser-style workspace and detail tabs, a clip-free server-side file/directory picker modal, split-pane `Route Explorer` with `Wide View` toggle, color-coded Top Molecules card frames (green/orange/red for solved/partial/no-route), diagram-first Synthesis Route viewer, eagerly computed statistics dashboards, static asset cache busting (`?v=<hash>` + `Cache-Control: no-store`), and version display in the GUI header and `/api/health`.
 - Unit, service, and integration test suite (`tests/test_azf_route_utils.py`, `tests/test_fastapi_service.py`), Apache-2.0 `LICENSE`, `README.md`, and workspace `release` skill.
 
-[unreleased]: https://github.com/halx/azf_route_viz/compare/v0.1.0...HEAD
+[unreleased]: https://github.com/halx/azf_route_viz/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/halx/azf_route_viz/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/halx/azf_route_viz/releases/tag/v0.1.0
