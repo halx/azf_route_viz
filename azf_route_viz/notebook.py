@@ -29,6 +29,7 @@ from azf_route_viz.core import (
     plot_resolution_statistics,
     plot_stock_statistics,
     render_route_image,
+    render_route_svg,
     select_default_route_idx,
     select_mols2grid_columns,
     summarize_batch_statistics,
@@ -61,7 +62,7 @@ def display_mols2grid(
     use_tooltip = tooltip if tooltip is not None else auto_tooltip
 
     transform: dict[str, Any] = dict(kwargs.pop("transform", {}) or {})
-    for col in (score_col, "CAZP (raw)", "CAZP"):
+    for col in (score_col, "CAZP (raw)", "CAZP", "top_score", "stock_availability"):
         if col in df.columns and col not in transform:
             transform[col] = lambda v: f"{v:.4f}" if pd.notna(v) else "-"
 
@@ -376,7 +377,7 @@ class LiveRouteExplorer:
         self._tooltip = tooltip if tooltip is not None else auto_tooltip
         self._n_items_per_page = n_items_per_page
         self._transform: dict[str, Any] = dict(grid_kwargs.pop("transform", {}) or {})
-        for col in (score_col, "CAZP (raw)", "CAZP"):
+        for col in (score_col, "CAZP (raw)", "CAZP", "top_score", "stock_availability"):
             if col in df.columns and col not in self._transform:
                 self._transform[col] = lambda v: f"{v:.4f}" if pd.notna(v) else "-"
         self._grid_kwargs = grid_kwargs
@@ -438,7 +439,23 @@ class LiveRouteExplorer:
             if (self.csv_row is not None and "step" in self.csv_row.index and pd.notna(self.csv_row["step"]))
             else None
         )
-        self.lookup_result = self.azf_index.find(query, step_hint=step_hint)
+        source_file_hint = (
+            str(self.csv_row["source_file"]).strip()
+            if (
+                self.csv_row is not None
+                and "source_file" in self.csv_row.index
+                and pd.notna(self.csv_row["source_file"])
+            )
+            else None
+        )
+        self.lookup_result = self.azf_index.find(
+            query,
+            step_hint=step_hint,
+            source_file_hint=source_file_hint,
+        )
+        has_csv_fields = self.csv_row is not None and any(
+            c in self.csv_row.index for c in ("Score", "CAZP (raw)", "CAZP", "step")
+        )
 
         with self.output:
             clear_output(wait=True)
@@ -450,7 +467,7 @@ class LiveRouteExplorer:
             )
             display_route_viewer(
                 self.lookup_result,
-                csv_row=self.csv_row,
+                csv_row=self.csv_row if has_csv_fields else None,
                 route_idx=None,
                 interactive=True,
                 in_stock_colors=self.in_stock_colors,
@@ -532,6 +549,18 @@ class LiveRouteExplorer:
         img.save(out)
         return out
 
+    def save_current_route_svg(self, output_path: str | Path) -> Path:
+        """Render and save the currently active synthesis route as SVG to ``output_path``."""
+        tree = self.current_tree
+        if tree is None:
+            raise ValueError("No synthesis route is currently selected.")
+        out = Path(output_path)
+        svg_text = render_route_svg(
+            tree, in_stock_colors=self.in_stock_colors, show_all=self.show_all
+        )
+        out.write_text(svg_text, encoding="utf-8")
+        return out
+
 
 def display_live_route_explorer(
     df: pd.DataFrame,
@@ -545,10 +574,10 @@ def display_live_route_explorer(
 
 
 class InputPathSelector:
-    """Interactive ``ipyfilechooser`` widgets for REINVENT CSV and AiZynthFinder outputs.
+    """Interactive ``ipyfilechooser`` widgets for optional REINVENT CSV and AiZynthFinder outputs.
 
     Provides:
-    - ``csv_chooser``: file picker filtered to ``*.csv``
+    - ``csv_chooser``: optional file picker filtered to ``*.csv`` (with ``clear_csv_btn``)
     - ``azf_dir_chooser``: directory picker (``show_only_dirs=True``) for batch JSON outputs
     - Live status indicator summarizing selected paths and detected batch JSON file count
     - Automatic sibling lookup: when a CSV is chosen and no output directory is selected yet,
@@ -593,6 +622,8 @@ class InputPathSelector:
             if d.is_dir():
                 azf_start_dir = d
                 azf_select_default = True
+                if not csv_select_default and start_dir is None and d.parent.is_dir():
+                    csv_start_dir = d.parent
         elif csv_select_default:
             sibling = detect_sibling_azf_dir(csv_start_dir / csv_filename)
             if sibling is not None:
@@ -602,11 +633,18 @@ class InputPathSelector:
         self.csv_chooser = FileChooser(
             path=str(csv_start_dir),
             filename=csv_filename,
-            title="<b>REINVENT Stage CSV file:</b>",
+            title="<b>REINVENT Stage CSV file (optional):</b>",
             filter_pattern="*.csv",
             select_default=csv_select_default,
             layout=widgets.Layout(width=width),
         )
+        self.clear_csv_btn = widgets.Button(
+            description="Clear CSV",
+            tooltip="Clear selected CSV to load all targets directly from AiZynthFinder JSON",
+            layout=widgets.Layout(width="100px", margin="24px 0 0 8px"),
+        )
+        self.clear_csv_btn.on_click(self._on_clear_csv_click)
+
         self.azf_dir_chooser = FileChooser(
             path=str(azf_start_dir),
             title="<b>AiZynthFinder JSON output directory:</b>",
@@ -619,7 +657,11 @@ class InputPathSelector:
         )
         self.status = widgets.HTML()
         self.widget = widgets.VBox(
-            [self.csv_chooser, self.azf_dir_chooser, self.status]
+            [
+                widgets.HBox([self.csv_chooser, self.clear_csv_btn]),
+                self.azf_dir_chooser,
+                self.status,
+            ]
         )
 
         self.csv_chooser.register_callback(self._on_csv_selected)
@@ -640,24 +682,36 @@ class InputPathSelector:
 
     @property
     def is_ready(self) -> bool:
-        """Return True when both a valid CSV file and output directory are selected."""
+        """Return True when a valid output directory is selected (and CSV is valid or omitted)."""
         csv_p = self.csv_path
         azf_d = self.azf_output_dir
-        return bool(csv_p and csv_p.is_file() and azf_d and azf_d.is_dir())
+        return bool(azf_d and azf_d.is_dir() and (csv_p is None or csv_p.is_file()))
 
-    def require_paths(self) -> tuple[Path, Path]:
-        """Validate and return ``(csv_path, azf_output_dir)``."""
+    def require_paths(self) -> tuple[Optional[Path], Path]:
+        """Validate and return ``(csv_path_or_None, azf_output_dir)``."""
         csv_p = self.csv_path
         azf_d = self.azf_output_dir
-        if csv_p is None or not csv_p.is_file():
+        if csv_p is not None and not csv_p.is_file():
             raise ValueError(
-                "Please select a valid REINVENT CSV file in the file chooser widget above."
+                f"Selected REINVENT CSV file does not exist: {csv_p}. "
+                "Choose a valid CSV or click Clear CSV."
             )
         if azf_d is None or not azf_d.is_dir():
             raise ValueError(
                 "Please select a valid AiZynthFinder JSON output directory in the directory chooser widget above."
             )
         return csv_p, azf_d
+
+    def _on_clear_csv_click(self, _btn: Any = None) -> None:
+        self.csv_chooser._select_default = False
+        self.csv_chooser._default_filename = ""
+        reset_path = (
+            self.csv_chooser.selected_path
+            or self.csv_chooser.default_path
+            or str(Path.cwd())
+        )
+        self.csv_chooser.reset(path=reset_path, filename="")
+        self._refresh_status()
 
     def _count_json_files(self, directory: Path) -> int:
         return count_json_files(directory)
@@ -691,11 +745,15 @@ class InputPathSelector:
         parts: list[str] = []
 
         if csv_p is None:
-            parts.append("CSV: <em>not selected</em>")
+            parts.append(
+                "CSV: <em>not selected (optional &mdash; will load all targets from AiZynthFinder JSON)</em>"
+            )
         elif csv_p.is_file():
             parts.append(f"CSV: <code style='color:#15803d;'>{csv_p}</code>")
         else:
             parts.append(f"CSV: <code style='color:#b91c1c;'>{csv_p} (not found)</code>")
+
+        self.clear_csv_btn.disabled = csv_p is None
 
         if azf_d is None:
             parts.append("AiZynthFinder outputs: <em>not selected</em>")

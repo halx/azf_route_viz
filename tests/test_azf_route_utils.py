@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import gzip
 import json
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import jupytext
@@ -27,11 +28,13 @@ from azf_route_utils import (
     extract_route_scores_table,
     extract_route_stock_usage,
     inspect_json_schema,
+    load_molecules_from_json,
     load_top_molecules,
     plot_global_statistics,
     plot_resolution_statistics,
     plot_stock_statistics,
     render_route_image,
+    render_route_svg,
     resolve_selected_smiles,
     select_default_route_idx,
     select_mols2grid_columns,
@@ -537,10 +540,13 @@ def test_live_route_explorer_selection_updates(tmp_path: Path) -> None:
     assert explorer.lookup_result.is_solved is True
     assert explorer.current_tree is not None
 
-    # Save current route image works on the active selection
+    # Save current route image and SVG work on the active selection
     out_png = tmp_path / "live_route.png"
     explorer.save_current_route_image(out_png)
     assert out_png.is_file() and out_png.stat().st_size > 0
+    out_svg = tmp_path / "live_route.svg"
+    explorer.save_current_route_svg(out_svg)
+    assert out_svg.is_file() and "<svg" in out_svg.read_text(encoding="utf-8")
 
     # Simulate unticking row 0 while row 1 remains -> falls back to remaining ticked row 1
     explorer.grid.widget.selection = '{1: "CCO"}'
@@ -590,6 +596,21 @@ def test_input_path_selector_widgets(tmp_path: Path, monkeypatch: pytest.MonkeyP
     assert sel2.csv_path == csv_file
     assert sel2.azf_output_dir == azf_dir
     assert sel2.is_ready is True
+
+    # Clearing CSV transitions cleanly to JSON-only mode
+    sel2._on_clear_csv_click()
+    assert sel2.csv_path is None
+    assert sel2.is_ready is True
+    assert sel2.require_paths() == (None, azf_dir)
+    assert "optional" in sel2.status.value.lower()
+
+    # JSON-only initialization via AZF_OUTPUT_DIR env var without AZF_CSV_PATH
+    monkeypatch.setenv("AZF_OUTPUT_DIR", str(azf_dir))
+    sel_env = InputPathSelector()
+    assert sel_env.csv_path is None
+    assert sel_env.azf_output_dir == azf_dir
+    assert sel_env.is_ready is True
+    assert sel_env.require_paths() == (None, azf_dir)
 
 
 def test_partial_route_classification_and_default_selection(tmp_path: Path) -> None:
@@ -1014,6 +1035,154 @@ def test_light_script_format_and_no_helper_defs() -> None:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
     ]
     assert defined_funcs == [], f"Notebook should not define helpers: {defined_funcs}"
+
+
+def test_load_molecules_from_json_and_source_file_hint(tmp_path: Path) -> None:
+    rec_unsolved_dup = {
+        "index": 0,
+        "target": "CC(=O)Nc1ccccc1",
+        "is_solved": False,
+        "top_score": 0.05,
+        "number_of_steps": 0,
+        "number_of_precursors": 1,
+        "number_of_precursors_in_stock": 0,
+        "stock_info": {"CC(=O)Nc1ccccc1": []},
+        "trees": [_sample_unsolved_tree()],
+    }
+    rec_solved_dup = {
+        "index": 0,
+        "target": "CC(=O)Nc1ccccc1",
+        "is_solved": True,
+        "top_score": 0.994,
+        "number_of_steps": 1,
+        "number_of_precursors": 2,
+        "number_of_precursors_in_stock": 2,
+        "stock_info": {"CC(=O)Cl": ["Enamine_BB"], "Nc1ccccc1": ["zinc"]},
+        "trees": [_sample_solved_tree()],
+    }
+    rec_partial = {
+        "index": 0,
+        "target": "CC(=O)Nc1ccc(Br)cc1",
+        "is_solved": False,
+        "top_score": 0.5226,
+        "number_of_steps": 0,
+        "number_of_precursors": 1,
+        "number_of_precursors_in_stock": 0,
+        "stock_info": {"CC(=O)Cl": ["Enamine_BB"], "Nc1ccc(Br)cc1": []},
+        "trees": [_sample_unsolved_tree(), _sample_partial_tree()],
+    }
+    rec_tie_a = {
+        "index": 1,
+        "target": "CCO",
+        "is_solved": False,
+        "top_score": 0.5226,
+        "number_of_steps": 0,
+        "stock_info": {"CCO": []},
+        "trees": [_sample_unsolved_tree()],
+    }
+    rec_blank = {
+        "index": 2,
+        "target": "   ",
+        "is_solved": False,
+        "top_score": 0.99,
+        "trees": [],
+    }
+
+    _write_azf_json(tmp_path / "output-1.json.gz", [rec_unsolved_dup], gzipped=True)
+    _write_azf_json(tmp_path / "output-2.json", [rec_partial, rec_tie_a, rec_blank], gzipped=False)
+    _write_azf_json(tmp_path / "output-10.json.gz", [rec_solved_dup], gzipped=True)
+
+    idx = AiZynthOutputIndex(tmp_path)
+    df_all = load_molecules_from_json(idx)
+    # 3 unique non-blank targets; sorted by top_score desc, tie-broken by natural file/record order
+    assert list(df_all["Rank"]) == [1, 2, 3]
+    assert list(df_all["SMILES"]) == [
+        "CC(=O)Nc1ccccc1",
+        "CC(=O)Nc1ccc(Br)cc1",
+        "CCO",
+    ]
+    assert list(df_all["source_file"]) == [
+        "output-10.json.gz",
+        "output-2.json",
+        "output-2.json",
+    ]
+    assert list(df_all["status"]) == ["solved", "partially solved", "unsolved"]
+    assert list(df_all["n_steps"]) == [1, 1, 0]
+    assert list(df_all["stock"]) == ["2/2", "1/2", "0/1"]
+
+    # Pre-collected stats_df produces identical output; top_n truncation & validation work
+    stats_df = collect_global_statistics(idx)
+    df_from_stats = load_molecules_from_json(stats_df)
+    pd.testing.assert_frame_equal(df_all, df_from_stats)
+    assert len(load_molecules_from_json(stats_df, top_n=2)) == 2
+
+    with pytest.raises(ValueError):
+        load_molecules_from_json(stats_df, top_n=0)
+
+    empty_df = load_molecules_from_json(pd.DataFrame())
+    assert empty_df.empty and "SMILES" in empty_df.columns and "top_score" in empty_df.columns
+
+    # source_file_hint resolves the highest-scoring duplicate occurrence in output-10.json.gz
+    hit_hinted = idx.find("CC(=O)Nc1ccccc1", source_file_hint="output-10.json.gz")
+    assert hit_hinted is not None
+    assert hit_hinted.source_file.name == "output-10.json.gz"
+    assert hit_hinted.is_solved is True
+
+    # select_mols2grid_columns picks JSON-only subset & tooltips
+    subset, tooltip = select_mols2grid_columns(df_all)
+    assert subset == ["img", "Rank", "top_score", "n_steps", "stock", "source_file"]
+    assert "SMILES" in tooltip
+    assert "status" in tooltip
+    assert "top_score" in tooltip
+
+    # LiveRouteExplorer works directly on JSON-only DataFrame without REINVENT columns
+    explorer = LiveRouteExplorer(df_all, idx, grid_name="test_json_only_explorer")
+    explorer.display(show_initial=True)
+    assert explorer.selected_smiles == "CC(=O)Nc1ccccc1"
+    assert explorer.lookup_result is not None
+    assert explorer.lookup_result.source_file.name == "output-10.json.gz"
+    assert explorer.lookup_result.is_solved is True
+    # summarize_target_record should not emit REINVENT Rank/Score when no CSV row is passed
+    summary_df = summarize_target_record(explorer.lookup_result, csv_row=None)
+    assert "REINVENT Rank" not in set(summary_df["Field"])
+    assert "REINVENT Score" not in set(summary_df["Field"])
+
+
+def test_render_route_svg_solved_partial_unsolved_and_options() -> None:
+    solved = _sample_solved_tree()
+    partial = _sample_partial_tree()
+    unsolved = _sample_unsolved_tree()
+
+    svg_solved = render_route_svg(solved)
+    root_solved = ET.fromstring(svg_solved)
+    assert root_solved.tag.endswith("svg")
+    assert 'stroke="green"' in svg_solved
+    assert "<circle " in svg_solved
+    assert "p=0.42" in svg_solved
+    assert "n=1200" in svg_solved
+
+    svg_no_annot = render_route_svg(solved, annotate_reactions=False)
+    ET.fromstring(svg_no_annot)
+    assert "p=0.42" not in svg_no_annot
+    assert "n=1200" not in svg_no_annot
+
+    svg_partial = render_route_svg(partial)
+    ET.fromstring(svg_partial)
+    assert 'stroke="green"' in svg_partial
+    assert 'stroke="orange"' in svg_partial
+    assert "p=0.35" in svg_partial
+
+    svg_unsolved = render_route_svg(unsolved)
+    ET.fromstring(svg_unsolved)
+    assert "<circle " not in svg_unsolved
+    assert 'stroke="orange"' in svg_unsolved
+
+    svg_rgb = render_route_svg(
+        partial, in_stock_colors={True: (0, 128, 0), False: (255, 165, 0)}
+    )
+    ET.fromstring(svg_rgb)
+    assert 'stroke="rgb(0,128,0)"' in svg_rgb
+    assert 'stroke="rgb(255,165,0)"' in svg_rgb
 
 
 # ---------------------------------------------------------------------------

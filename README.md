@@ -4,8 +4,8 @@ Interactive Jupyter notebook (in [Jupytext](https://jupytext.readthedocs.io/) `p
 
 ## Features
 
-- **Interactive Input Selection**: Pick your REINVENT stage CSV (`*.csv`) and AiZynthFinder JSON output directory with `ipyfilechooser` widgets (automatically detecting a sibling `reinvent-aizynthfinder-outputs/` folder when present).
-- **REINVENT CSV Filtering**: Excludes invalid molecules (`SMILES_state == 0`), sorts by `Score` descending, deduplicates by `SMILES` keeping the highest-scoring row, and selects the top `N`.
+- **Interactive Input Selection**: Pick the AiZynthFinder JSON output directory and, optionally, a REINVENT stage CSV (`*.csv`) with `ipyfilechooser` widgets (automatically detecting a sibling `reinvent-aizynthfinder-outputs/` folder when a CSV is chosen, or clicking **Clear CSV** to load all targets directly from JSON).
+- **REINVENT CSV Filtering (Optional)**: When a REINVENT CSV is supplied, excludes invalid molecules (`SMILES_state == 0`), sorts by `Score` descending, deduplicates by `SMILES` keeping the highest-scoring row, and selects the top `N`. When omitted (JSON-only mode), loads all unique targets directly from the AiZynthFinder JSON directory sorted by `top_score` descending and deduplicated by `SMILES`.
 - **Live `mols2grid` Selection**: Displays top-scoring molecules in an interactive `mols2grid` grid. Ticking or unticking checkboxes updates the synthesis route viewer **live** right below the grid via `mols2grid`'s `MolGridWidget` (`anywidget`) and keeps Python state synced on `explorer` (`explorer.selected_smiles`, `explorer.selection`, `explorer.lookup_result`, `explorer.route_idx`).
 - **Multi-File Batch JSON Lookup**: Searches per-batch AiZynthFinder outputs (`output-*.json.gz` or `.json`, pandas `orient="table"` format) using a fast path (`output-{step}.json.gz` when CSV `step` is known) with a lazily cached full-directory index and RDKit canonical-SMILES fallback.
 - **Route & Metadata Visualization**: Renders synthesis trees via `aizynthfinder.reactiontree.ReactionTree.to_image()` directly beneath `mols2grid`, including:
@@ -23,8 +23,8 @@ Interactive Jupyter notebook (in [Jupytext](https://jupytext.readthedocs.io/) `p
   - Stock catalog usage & single-vendor coverage across solved and partially solved routes (counting how many times each stock contributed to a route and highlighting which stock covers **all building blocks** of a route from a single vendor)
 - **FastAPI Web Service (`azf_route_viz.api`)**: Reuses the shared `azf_route_viz.core` module to serve a self-contained web UI and JSON/PNG REST API:
   - Browser-style workspace tabs (`Dataset`, `Route Explorer`, `Batch Statistics`) with a clip-free local path selector & filesystem picker modal (auto-detects sibling `reinvent-aizynthfinder-outputs/`) and configurable `Top N` (`1..1000`, default `50`)
-  - Split-pane `Route Explorer` with a `mols2grid`-style molecule card grid (RDKit 2D SVGs, resolution-status card frames in green/orange/red for solved/partial/no-route molecules, search, sorting, pagination, collapsible manual SMILES lookup, and `Wide View` toggle) alongside a sticky diagram-first `Synthesis Route` viewer
-  - Clean `Diagram` view by default with route selector, PNG download, and detailed metadata tucked into browser-style tabs (`Scores & Summary`, `Precursors`, `Reaction Steps`, `Stored Routes`, `Schema`)
+  - Split-pane `Route Explorer` with a `mols2grid`-style molecule card grid (RDKit 2D SVGs, resolution-status card frames in green/orange/red for solved/partial/no-route molecules, search, route-status filter, batch-file filter in JSON-only mode, dynamic sorting, pagination, collapsible manual SMILES lookup, and `Wide View` toggle) alongside a sticky diagram-first `Synthesis Route` viewer
+  - Clean `Diagram` view by default with route selector, PNG & vector SVG downloads, a **Pop Out ↗** window with zoom controls, and detailed metadata tucked into browser-style tabs (`Scores & Summary`, `Precursors`, `Reaction Steps`, `Stored Routes`, `Schema`)
   - **Eager Global, Resolution & Stock Statistics**: Automatically computed in the background as soon as a dataset loads, organized into browser-style tabs (`Global Distributions`, `Per-Batch Resolution`, `Stock & Vendors`, and `Summary Tables` sub-tabs for `Route Resolution`, `Numeric Distributions`, `Per-Batch (JSON)`, `Stock Usage`, and `Vendor Coverage`) with content-hashed static asset cache busting (`?v=<hash>` + `Cache-Control: no-store` on `/`)
 - **Clean Shared Architecture**: Shared domain logic lives in `azf_route_viz/core.py`, Jupyter widgets in `azf_route_viz/notebook.py` (re-exported by `azf_route_utils.py`), FastAPI endpoints in `azf_route_viz/api.py` + `service.py`, keeping `route_visualizer.py` concise in Jupytext `py:light` format.
 
@@ -95,9 +95,9 @@ Optional CLI flags & environment variables:
 Main REST endpoints:
 - `GET /api/health` — service health and configured root boundary
 - `GET /api/fs/list` & `GET /api/fs/suggest-output-dir` — server-side CSV/directory picker and sibling output directory detection
-- `POST /api/sessions` — load CSV (`top_n` in `1..1000`), build `AiZynthOutputIndex`, and start background statistics computation
-- `GET /api/sessions/{id}/molecules` — paginated molecule cards with inline RDKit SVGs, search, and sorting
-- `GET /api/sessions/{id}/route` & `/route/image` — route metadata, folded table payloads, and PNG diagram
+- `POST /api/sessions` — load optional CSV (`top_n` in `1..1000`) or JSON-only (all unique targets), build `AiZynthOutputIndex`, and start background statistics computation
+- `GET /api/sessions/{id}/molecules` — paginated molecule cards with inline RDKit SVGs, search, route-status/file filtering, and sorting
+- `GET /api/sessions/{id}/route`, `/route/image`, `/route/svg`, & `GET /sessions/{id}/route/popout` — route metadata, folded table payloads, PNG & vector SVG diagram downloads, and standalone pop-out viewer window
 - `GET /api/sessions/{id}/stats` & `/stats/plot/{global|resolution|stock}` — global, per-batch resolution, and stock summary tables and PNG charts
 
 ### Option B: Jupyter Notebook (`route_visualizer.py`)
@@ -108,9 +108,9 @@ Main REST endpoints:
    jupytext --to ipynb route_visualizer.py
    ```
 3. In **Section 1 (Select Input Files & Display Options)**, use the interactive `ipyfilechooser` widgets to select:
-   - Your REINVENT stage CSV file (`*.csv`)
    - The directory containing AiZynthFinder batch JSON outputs (`output-*.json.gz` or `*.json`; auto-detected if a sibling `reinvent-aizynthfinder-outputs/` folder exists next to the CSV)
-   - Optionally adjust `TOP_N` (default `50`)
+   - Optionally, your REINVENT stage CSV file (`*.csv`), or leave blank / click **Clear CSV** to load all unique targets directly from the AiZynthFinder JSON files
+   - Optionally adjust `TOP_N` (default `50`, used when a REINVENT CSV is selected)
 4. Run Sections 2–3 and tick any molecule checkbox in the `mols2grid` widget — the interactive route selector and retrosynthesis tree diagram refresh automatically right below the grid, followed by precursor availability, reaction metadata, target summary, and stored routes.
    - When a molecule is not fully solved but has partial retrosynthesis routes, the first partial route is surfaced automatically and annotated as **`PARTIALLY SOLVED`** with orange non-stock leaf nodes.
 5. In **Section 5 (Global Statistics)**, inspect run-wide resolution statistics, the 2×2 distribution dashboard (steps, status breakdown, state scores, needed iterations), the 3-panel **Overall & Per-Batch (Per JSON File) Route Resolution** chart and per-batch summary DataFrame (`summarize_batch_statistics`), and the stock usage & single-vendor coverage summary tables and charts across all JSON files in the selected output directory, with the raw per-target DataFrame returned in `global_stats_df` (including `stocks_contributing`, `stocks_all_building_blocks`, `stocks_all_in_stock_building_blocks`, and `is_single_vendor`).
@@ -132,6 +132,9 @@ To verify end-to-end Jupytext conversion and headless notebook execution (option
 
 ```bash
 PYTHONPATH=. jupytext --to ipynb --execute --output /tmp/route_visualizer_test.ipynb route_visualizer.py
+
+PYTHONPATH=. AZF_OUTPUT_DIR=/path/to/reinvent-aizynthfinder-outputs \
+  jupytext --to ipynb --execute --output /tmp/route_visualizer_test.ipynb route_visualizer.py
 
 PYTHONPATH=. AZF_CSV_PATH=/path/to/stage1_1.csv AZF_OUTPUT_DIR=/path/to/reinvent-aizynthfinder-outputs \
   jupytext --to ipynb --execute --output /tmp/route_visualizer_test.ipynb route_visualizer.py

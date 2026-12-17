@@ -15,12 +15,12 @@
 
 # # AiZynthFinder Synthesis Route Visualizer
 #
-# Interactive notebook for inspecting top-scoring REINVENT molecules and visualizing
-# their AiZynthFinder retrosynthesis routes and metadata across per-batch JSON outputs.
+# Interactive notebook for inspecting AiZynthFinder retrosynthesis routes and metadata
+# across per-batch JSON outputs, with optional REINVENT stage CSV scoring and filtering.
 #
 # **Workflow**
-# 1. Choose a REINVENT stage CSV file and the AiZynthFinder JSON output directory using the file/directory picker widgets.
-# 2. Load top `N` unique valid molecules (`SMILES_state != 0`), sorted by `Score` descending.
+# 1. Choose the AiZynthFinder JSON output directory (and optionally a REINVENT stage CSV file) using the picker widgets.
+# 2. If a CSV is provided, load top `N` unique valid molecules (`SMILES_state != 0`), sorted by `Score` descending; otherwise, load all unique targets from the AiZynthFinder JSON files sorted by `top_score` descending.
 # 3. Browse molecules in `mols2grid` and **tick a checkbox** — the synthesis route visualization refreshes **live** right below the grid, followed by precursor stock catalogs, reaction metadata, target summary, and stored routes.
 # 4. Optionally override with any manual SMILES, inspect the JSON schema, or export the active route diagram as PNG.
 # 5. Analyze global statistics across all AiZynthFinder batch JSON files (overall and per-batch no/partial/full route resolution, step histogram, state score distribution, needed iteration distribution, and stock catalog usage / single-vendor full-route coverage).
@@ -35,45 +35,60 @@ from azf_route_utils import (
     display_input_selectors,
     display_live_route_explorer,
     inspect_json_schema,
+    load_molecules_from_json,
     load_top_molecules,
 )
 # -
 
 # ## 1. Select Input Files & Display Options
 #
-# Use the widgets below to select your REINVENT stage CSV (`*.csv`) and the directory
-# containing AiZynthFinder batch output files (`output-*.json.gz` or `*.json`).
-# After selecting both paths, run Section 2 onward.
+# Use the widgets below to select the directory containing AiZynthFinder batch output files
+# (`output-*.json.gz` or `*.json`) and, optionally, your REINVENT stage CSV (`*.csv`).
+# Leave the CSV unselected (or click **Clear CSV**) to load all targets directly from JSON.
+# After selecting inputs, run Section 2 onward.
 
 # +
-TOP_N = 50
+TOP_N = 50  # Applied when a REINVENT CSV is selected; JSON-only mode loads all unique targets.
 IN_STOCK_COLORS = dict(DEFAULT_IN_STOCK_COLORS)  # {True: "green", False: "orange"}
 
 paths = display_input_selectors()
 # -
 
-# ## 2. Load Top-N REINVENT Molecules & Prepare AiZynthFinder Index
+# ## 2. Load Molecules & Prepare AiZynthFinder Index
 #
-# Invalid molecules (`SMILES_state == 0`) are excluded, rows are sorted by `Score` descending,
-# deduplicated by `SMILES` (keeping the highest-scoring row), and truncated to `TOP_N`.
+# - **With REINVENT CSV**: excludes invalid molecules (`SMILES_state == 0`), sorts by `Score` descending, deduplicates by `SMILES`, and truncates to `TOP_N`.
+# - **Without REINVENT CSV (JSON-only)**: loads all unique targets directly from the AiZynthFinder JSON directory, sorted by `top_score` descending and deduplicated by `SMILES`.
 
 # +
 preview_df = None
 if not paths.is_ready:
     top_df, azf_index = None, None
     print(
-        "Select a REINVENT CSV file and an AiZynthFinder JSON output directory in "
+        "Select an AiZynthFinder JSON output directory (and optionally a REINVENT CSV file) in "
         "Section 1 above, then re-run this cell."
     )
 else:
     csv_path, azf_output_dir = paths.require_paths()
-    top_df = load_top_molecules(csv_path, top_n=TOP_N)
     azf_index = AiZynthOutputIndex(azf_output_dir)
-    print(
-        f"Loaded top {len(top_df)} unique valid molecules from {csv_path.name} "
-        f"({len(azf_index.files)} AiZynthFinder batch files found)"
-    )
-    preview_df = top_df[["Rank", "SMILES", "Score", "step"]].head(10)
+    if csv_path is not None:
+        top_df = load_top_molecules(csv_path, top_n=TOP_N)
+        print(
+            f"Loaded top {len(top_df)} unique valid molecules from {csv_path.name} "
+            f"({len(azf_index.files)} AiZynthFinder batch files found)"
+        )
+        preview_cols = [c for c in ("Rank", "SMILES", "Score", "step") if c in top_df.columns]
+    else:
+        top_df = load_molecules_from_json(azf_index)
+        print(
+            f"Loaded {len(top_df)} unique target molecules directly from "
+            f"{len(azf_index.files)} AiZynthFinder JSON file(s) in {azf_output_dir.name}"
+        )
+        preview_cols = [
+            c
+            for c in ("Rank", "SMILES", "top_score", "status", "n_steps", "stock", "source_file")
+            if c in top_df.columns
+        ]
+    preview_df = top_df[preview_cols].head(10)
 preview_df
 # -
 
@@ -92,7 +107,7 @@ preview_df
 # +
 if top_df is None or azf_index is None:
     explorer = None
-    print("Waiting for valid CSV and AiZynthFinder output directory from Section 1.")
+    print("Waiting for valid AiZynthFinder output directory from Section 1.")
 else:
     explorer = display_live_route_explorer(
         top_df,

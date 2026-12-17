@@ -5,6 +5,7 @@ from __future__ import annotations
 import gzip
 import json
 import re
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pandas as pd
@@ -350,6 +351,13 @@ def test_ui_html_and_folded_tables(tmp_path: Path) -> None:
         assert 'id="fs-current-path"' in html
         assert 'class="fs-selection-box"' in html
         assert 'id="fs-selection-preview"' in html
+        assert 'id="clear-csv-btn"' in html
+        assert 'id="mol-status-filter"' in html
+        assert 'id="mol-file-filter"' in html
+        assert 'id="topn-hint"' in html
+        assert 'id="download-route-svg-btn"' in html
+        assert 'id="popout-route-btn"' in html
+        assert re.search(r'<input[^>]*id="csv-path"[^>]*\brequired\b', html) is None
 
         assert 'class="mol-status-legend"' in html
         assert 'id="route-scores-bar"' in html
@@ -390,6 +398,13 @@ def test_ui_html_and_folded_tables(tmp_path: Path) -> None:
         assert "REACTION_HEADER_HELP" in js_resp.text
         assert "col-help-trigger" in js_resp.text
         assert "showColHelpPopover" in js_resp.text
+        assert "configureExplorerControls" in js_resp.text
+        assert "syncCsvOptionalState" in js_resp.text
+        assert "mol-status-filter" in js_resp.text
+        assert "mol-file-filter" in js_resp.text
+        assert "download-route-svg-btn" in js_resp.text
+        assert "popout-route-btn" in js_resp.text
+        assert "/route/popout" in js_resp.text
         for col in REACTION_DISPLAY_COLS:
             assert col in js_resp.text
 
@@ -522,6 +537,39 @@ def test_session_molecules_route_and_eager_stats_workflow(tmp_path: Path) -> Non
         assert img_resp.headers["content-type"] == "image/png"
         assert img_resp.content[:8] == b"\x89PNG\r\n\x1a\n"
         assert "attachment" in img_resp.headers["content-disposition"]
+
+        # Route SVG endpoint (inline and download attachment)
+        assert r0["active_route"]["svg_url"].startswith(f"/api/sessions/{sid}/route/svg?")
+        svg_resp = client.get(r0["active_route"]["svg_url"])
+        assert svg_resp.status_code == 200
+        assert svg_resp.headers["content-type"].startswith("image/svg+xml")
+        assert ET.fromstring(svg_resp.text).tag.endswith("svg")
+        assert "p=0.42" in svg_resp.text
+
+        svg_dl = client.get(
+            f"/api/sessions/{sid}/route/svg",
+            params={"row_idx": 0, "route_idx": 0, "download": "true"},
+        )
+        assert svg_dl.status_code == 200
+        assert svg_dl.headers["content-type"].startswith("image/svg+xml")
+        assert 'filename="route_0.svg"' in svg_dl.headers["content-disposition"]
+
+        # Route pop-out HTML view and cache-busted popout.js asset
+        popout_resp = client.get(
+            f"/sessions/{sid}/route/popout",
+            params={"row_idx": 0, "route_idx": 0, "rank": 1},
+        )
+        assert popout_resp.status_code == 200
+        assert popout_resp.headers.get("cache-control") == "no-store"
+        pop_html = popout_resp.text
+        assert 'id="popout-route-select"' in pop_html
+        assert 'id="popout-zoom-in"' in pop_html
+        assert 'id="popout-download-png"' in pop_html
+        assert 'id="popout-download-svg"' in pop_html
+        assert 'id="popout-route-image"' in pop_html
+        pop_js_match = re.search(r"/static/popout\.js\?v=([0-9a-f]{12})", pop_html)
+        assert pop_js_match is not None
+        assert client.get(pop_js_match.group(0)).status_code == 200
 
         # 4. Partial route auto-selection (row_idx=1 has 0-step tree[0] and partial tree[1])
         route1 = client.get(f"/api/sessions/{sid}/route", params={"row_idx": 1})
@@ -696,6 +744,18 @@ def test_input_validation_and_error_handling(tmp_path: Path) -> None:
             ).status_code
             == 404
         )
+        assert (
+            client.get(
+                f"/api/sessions/{sid}/route/svg", params={"row_idx": 3}
+            ).status_code
+            == 404
+        )
+        assert (
+            client.get(
+                f"/api/sessions/{sid}/route/svg", params={"row_idx": 0, "route_idx": 99}
+            ).status_code
+            == 400
+        )
         assert client.get(f"/api/sessions/{sid}/stats/plot/unknown").status_code == 404
         assert (
             client.get("/api/molecules/svg", params={"smiles": "not_a_smiles"}).status_code
@@ -744,6 +804,203 @@ def test_stats_with_zero_solved_and_no_stock_data(tmp_path: Path) -> None:
         assert client.get(stats["plots"]["global_url"]).status_code == 200
         assert client.get(stats["plots"]["resolution_url"]).status_code == 200
         assert client.get(f"/api/sessions/{sid}/stats/plot/stock").status_code == 404
+
+
+def test_json_only_session_filtering_sorting_and_dedup(tmp_path: Path) -> None:
+    azf_dir = tmp_path / "azf_only"
+    azf_dir.mkdir(parents=True)
+
+    rec_dup_low = {
+        "index": 0,
+        "target": "CC(=O)Nc1ccccc1",
+        "is_solved": False,
+        "top_score": 0.05,
+        "number_of_steps": 0,
+        "number_of_precursors": 1,
+        "number_of_precursors_in_stock": 0,
+        "stock_info": {"CC(=O)Nc1ccccc1": []},
+        "trees": [_unsolved_tree()],
+    }
+    rec_dup_high = {
+        "index": 0,
+        "target": "CC(=O)Nc1ccccc1",
+        "is_solved": True,
+        "top_score": 0.994,
+        "number_of_steps": 1,
+        "number_of_precursors": 2,
+        "number_of_precursors_in_stock": 2,
+        "number_of_routes": 1,
+        "number_of_solved_routes": 1,
+        "first_solution_iteration": 5,
+        "search_time": 1.1,
+        "first_solution_time": 0.3,
+        "stock_info": {"CC(=O)Cl": ["Enamine_BB"], "Nc1ccccc1": ["zinc"]},
+        "profiling": {"iterations": 100},
+        "trees": [_solved_tree()],
+    }
+    rec_partial = {
+        "index": 0,
+        "target": "CC(=O)Nc1ccc(Br)cc1",
+        "is_solved": False,
+        "top_score": 0.5226,
+        "number_of_steps": 0,
+        "number_of_precursors": 1,
+        "number_of_precursors_in_stock": 0,
+        "stock_info": {"CC(=O)Cl": ["Enamine_BB"], "Nc1ccc(Br)cc1": []},
+        "profiling": {"iterations": 100},
+        "trees": [_unsolved_tree(), _partial_tree()],
+    }
+    rec_unsolved = {
+        "index": 1,
+        "target": "CCO",
+        "is_solved": False,
+        "top_score": 0.0491,
+        "number_of_steps": 0,
+        "number_of_precursors": 1,
+        "number_of_precursors_in_stock": 0,
+        "stock_info": {"CCO": []},
+        "profiling": {"iterations": 100},
+        "trees": [_unsolved_tree()],
+    }
+
+    _write_azf_json(azf_dir / "output-1.json.gz", [rec_dup_low], gzipped=True)
+    _write_azf_json(azf_dir / "output-2.json", [rec_partial, rec_unsolved], gzipped=False)
+    _write_azf_json(azf_dir / "output-10.json.gz", [rec_dup_high], gzipped=True)
+
+    app = create_app(allowed_root=tmp_path)
+    with TestClient(app) as client:
+        # 1. Create JSON-only session (csv_path omitted, top_n=1 is ignored so all 3 unique targets load)
+        resp = client.post(
+            "/api/sessions",
+            json={"azf_output_dir": str(azf_dir), "top_n": 1},
+        )
+        assert resp.status_code == 200
+        sess = resp.json()
+        sid = sess["session_id"]
+        assert sess["mode"] == "json_only"
+        assert sess["has_csv"] is False
+        assert sess["csv_path"] is None
+        assert sess["csv_name"] is None
+        assert sess["top_n"] is None
+        assert sess["molecule_count"] == 3
+        assert sess["batch_file_count"] == 3
+        assert sess["source_files"] == ["output-1.json.gz", "output-2.json", "output-10.json.gz"]
+        assert sess["card_columns"] == ["Rank", "top_score", "n_steps", "stock", "source_file"]
+
+        # Blank string csv_path also creates a JSON-only session cleanly
+        resp_blank = client.post(
+            "/api/sessions",
+            json={"csv_path": "   ", "azf_output_dir": str(azf_dir), "top_n": None},
+        )
+        assert resp_blank.status_code == 200
+        assert resp_blank.json()["has_csv"] is False
+
+        # 2. Molecules sorted by top_score desc and deduplicated
+        mols = client.get(f"/api/sessions/{sid}/molecules").json()
+        assert mols["total_items"] == 3
+        assert [it["smiles"] for it in mols["items"]] == [
+            "CC(=O)Nc1ccccc1",
+            "CC(=O)Nc1ccc(Br)cc1",
+            "CCO",
+        ]
+        assert [it["route_status"] for it in mols["items"]] == [
+            "solved",
+            "partially solved",
+            "unsolved",
+        ]
+        assert mols["items"][0]["fields"]["top_score"] == "0.9940"
+        assert mols["items"][0]["fields"]["n_steps"] == "1"
+        assert mols["items"][0]["fields"]["stock"] == "2/2"
+        assert mols["items"][0]["fields"]["source_file"] == "output-10"
+
+        # 3. Route lookup uses source_file_hint -> hits solved record in output-10.json.gz
+        route0 = client.get(f"/api/sessions/{sid}/route", params={"row_idx": 0})
+        assert route0.status_code == 200
+        r0 = route0.json()
+        assert r0["source_file"] == "output-10.json.gz"
+        assert r0["active_route"]["status"] == "solved"
+        summary_fields = {
+            row["Field"] for row in r0["tables"]["target_summary"]["rows"]
+        }
+        assert "REINVENT Rank" not in summary_fields
+        assert "REINVENT Score" not in summary_fields
+
+        # 4. Status filtering, batch file filtering, and natural source_file sorting
+        solved_only = client.get(
+            f"/api/sessions/{sid}/molecules", params={"status": "solved"}
+        ).json()
+        assert [it["smiles"] for it in solved_only["items"]] == ["CC(=O)Nc1ccccc1"]
+
+        partial_only = client.get(
+            f"/api/sessions/{sid}/molecules", params={"status": "partially solved"}
+        ).json()
+        assert [it["smiles"] for it in partial_only["items"]] == ["CC(=O)Nc1ccc(Br)cc1"]
+
+        bad_status = client.get(
+            f"/api/sessions/{sid}/molecules", params={"status": "bogus"}
+        )
+        assert bad_status.status_code == 422
+        assert bad_status.json()["error_code"] == "invalid_status_filter"
+
+        file_filtered = client.get(
+            f"/api/sessions/{sid}/molecules", params={"source_file": "output-2.json"}
+        ).json()
+        assert [it["smiles"] for it in file_filtered["items"]] == [
+            "CC(=O)Nc1ccc(Br)cc1",
+            "CCO",
+        ]
+
+        # Natural sort puts output-2.json before output-10.json.gz
+        sorted_files = client.get(
+            f"/api/sessions/{sid}/molecules",
+            params={"sort_by": "source_file", "sort_dir": "asc"},
+        ).json()
+        assert [it["fields"]["source_file"] for it in sorted_files["items"]] == [
+            "output-2",
+            "output-2",
+            "output-10",
+        ]
+
+        sorted_steps = client.get(
+            f"/api/sessions/{sid}/molecules",
+            params={"sort_by": "n_steps", "sort_dir": "asc"},
+        ).json()
+        assert sorted_steps["items"][0]["smiles"] == "CCO"
+
+        # 5. Stats work seamlessly
+        stats = client.get(f"/api/sessions/{sid}/stats")
+        assert stats.status_code == 200
+        assert stats.json()["total_targets"] == 4
+
+        # 6. Status filter also works in CSV mode
+        csv_path, csv_azf_dir = _create_sample_run(tmp_path)
+        csv_sid = client.post(
+            "/api/sessions",
+            json={"csv_path": str(csv_path), "azf_output_dir": str(csv_azf_dir), "top_n": 10},
+        ).json()["session_id"]
+        csv_partial = client.get(
+            f"/api/sessions/{csv_sid}/molecules", params={"status": "partially solved"}
+        ).json()
+        assert [it["smiles"] for it in csv_partial["items"]] == ["CC(=O)Nc1ccc(Br)cc1"]
+
+        # 7. Error handling in JSON-only mode (corrupt JSON & empty targets)
+        corrupt_dir = tmp_path / "corrupt_json_only"
+        corrupt_dir.mkdir()
+        (corrupt_dir / "output-1.json").write_text("{broken", encoding="utf-8")
+        r_corrupt = client.post(
+            "/api/sessions", json={"azf_output_dir": str(corrupt_dir)}
+        )
+        assert r_corrupt.status_code == 422
+        assert r_corrupt.json()["error_code"] == "corrupt_json"
+
+        empty_recs_dir = tmp_path / "empty_recs_json_only"
+        empty_recs_dir.mkdir()
+        _write_azf_json(empty_recs_dir / "output-1.json", [], gzipped=False)
+        r_empty = client.post(
+            "/api/sessions", json={"azf_output_dir": str(empty_recs_dir)}
+        )
+        assert r_empty.status_code == 422
+        assert r_empty.json()["error_code"] == "no_valid_molecules"
 
 
 @pytest.mark.skipif(

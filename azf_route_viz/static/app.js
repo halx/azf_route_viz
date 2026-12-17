@@ -3,13 +3,18 @@
 
   const state = {
     sessionId: null,
+    hasCsv: true,
+    sourceFiles: [],
     selectedRowIdx: null,
     selectedRank: null,
     selectedSmiles: null,
+    activeRouteIdx: null,
     page: 1,
     pageSize: 12,
     totalPages: 1,
     search: "",
+    statusFilter: "",
+    sourceFileFilter: "",
     sortBy: "",
     sortDir: "asc",
     wideRoute: false,
@@ -307,6 +312,111 @@
     }
   }
 
+  function syncCsvOptionalState() {
+    const csvInput = $("csv-path");
+    const topNInput = $("top-n");
+    const topNHint = $("topn-hint");
+    const clearBtn = $("clear-csv-btn");
+    const hasCsvInput = Boolean(csvInput && csvInput.value.trim());
+
+    if (topNInput) {
+      topNInput.disabled = !hasCsvInput;
+      topNInput.required = hasCsvInput;
+    }
+    if (topNHint) {
+      const maxTopN = topNInput ? topNInput.max || "1000" : "1000";
+      topNHint.textContent = hasCsvInput
+        ? `1–${maxTopN}`
+        : "CSV only — loads all targets when blank";
+    }
+    if (clearBtn) {
+      clearBtn.disabled = !hasCsvInput;
+    }
+  }
+
+  function batchDisplayLabel(filename) {
+    if (!filename) return "";
+    if (filename.endsWith(".json.gz")) return filename.slice(0, -".json.gz".length);
+    if (filename.endsWith(".json")) return filename.slice(0, -".json".length);
+    return filename;
+  }
+
+  function configureExplorerControls(session) {
+    state.hasCsv = Boolean(session.has_csv);
+    state.sourceFiles = Array.isArray(session.source_files) ? session.source_files : [];
+    state.statusFilter = "";
+    state.sourceFileFilter = "";
+
+    const heading = $("molecules-heading");
+    if (heading) {
+      heading.textContent = state.hasCsv ? "Top Molecules" : "Molecules";
+    }
+
+    const searchInput = $("mol-search");
+    if (searchInput) {
+      searchInput.value = "";
+      searchInput.placeholder = state.hasCsv
+        ? "Filter SMILES, Rank, step…"
+        : "Filter SMILES, Rank, status, file…";
+    }
+
+    const statusFilter = $("mol-status-filter");
+    if (statusFilter) {
+      statusFilter.value = "";
+    }
+
+    const fileFilter = $("mol-file-filter");
+    if (fileFilter) {
+      fileFilter.innerHTML = "";
+      const allOpt = document.createElement("option");
+      allOpt.value = "";
+      allOpt.textContent = "All JSON files";
+      fileFilter.appendChild(allOpt);
+      for (const fname of state.sourceFiles) {
+        const opt = document.createElement("option");
+        opt.value = fname;
+        opt.textContent = batchDisplayLabel(fname);
+        opt.title = fname;
+        fileFilter.appendChild(opt);
+      }
+      fileFilter.value = "";
+      if (!state.hasCsv && state.sourceFiles.length > 1) {
+        show(fileFilter);
+      } else {
+        hide(fileFilter);
+      }
+    }
+
+    const sortSel = $("mol-sort");
+    if (sortSel) {
+      const sortOptions = state.hasCsv
+        ? [
+            { value: "", label: "Rank (default)" },
+            { value: "Score:desc", label: "Score ↓" },
+            { value: "Score:asc", label: "Score ↑" },
+            { value: "step:asc", label: "Step ↑" },
+            { value: "step:desc", label: "Step ↓" },
+          ]
+        : [
+            { value: "", label: "Rank / State Score ↓" },
+            { value: "top_score:desc", label: "State Score ↓" },
+            { value: "top_score:asc", label: "State Score ↑" },
+            { value: "n_steps:asc", label: "Steps ↑" },
+            { value: "n_steps:desc", label: "Steps ↓" },
+            { value: "source_file:asc", label: "Source File ↑" },
+            { value: "source_file:desc", label: "Source File ↓" },
+          ];
+      sortSel.innerHTML = "";
+      for (const item of sortOptions) {
+        const opt = document.createElement("option");
+        opt.value = item.value;
+        opt.textContent = item.label;
+        sortSel.appendChild(opt);
+      }
+      sortSel.value = "";
+    }
+  }
+
   // ---- Dataset Loading ----
   $("load-form").addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -315,7 +425,7 @@
 
     const csvPath = $("csv-path").value.trim();
     const azfDir = $("azf-dir").value.trim();
-    const topN = Number($("top-n").value);
+    const topN = csvPath ? Number($("top-n").value) : null;
 
     const btn = $("load-dataset-btn");
     btn.disabled = true;
@@ -326,7 +436,7 @@
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          csv_path: csvPath,
+          csv_path: csvPath || null,
           azf_output_dir: azfDir,
           top_n: topN,
         }),
@@ -342,14 +452,21 @@
       state.selectedSmiles = null;
       state.autoSwitchedToScores = false;
 
-      $("mol-search").value = "";
-      $("mol-sort").value = "";
       $("manual-smiles-input").value = "";
+      configureExplorerControls(session);
 
-      $("input-status").textContent = `Loaded top ${session.molecule_count} unique valid molecules from ${session.csv_name} (${session.batch_file_count} AiZynthFinder batch files found).`;
+      if (session.has_csv) {
+        $("input-status").textContent =
+          `Loaded top ${session.molecule_count} unique valid molecules from ${session.csv_name} (${session.batch_file_count} AiZynthFinder batch files found).`;
+        $("session-badge").textContent =
+          `${session.csv_name} · Top ${session.molecule_count} · ${session.batch_file_count} JSON`;
+      } else {
+        $("input-status").textContent =
+          `Loaded ${session.molecule_count.toLocaleString()} unique molecules directly from ${session.batch_file_count} AiZynthFinder JSON files in ${session.azf_dir_name} (sorted by State Score).`;
+        $("session-badge").textContent =
+          `${session.azf_dir_name} (JSON-only) · ${session.molecule_count.toLocaleString()} mols · ${session.batch_file_count} JSON`;
+      }
       show($("input-status"));
-
-      $("session-badge").textContent = `${session.csv_name} · Top ${session.molecule_count} · ${session.batch_file_count} JSON`;
       show($("session-badge"));
 
       // Enable workspace tabs & show counts
@@ -382,6 +499,12 @@
   });
 
   // ---- Molecules Grid ----
+  const CARD_FIELD_LABELS = {
+    n_steps: "Steps",
+    stock: "Stock",
+    source_file: "File",
+  };
+
   async function loadMolecules(autoSelectFirst = false) {
     if (!state.sessionId) return;
     const params = new URLSearchParams({
@@ -389,6 +512,8 @@
       page_size: String(state.pageSize),
     });
     if (state.search) params.set("search", state.search);
+    if (state.statusFilter) params.set("status", state.statusFilter);
+    if (state.sourceFileFilter) params.set("source_file", state.sourceFileFilter);
     if (state.sortBy) {
       params.set("sort_by", state.sortBy);
       params.set("sort_dir", state.sortDir);
@@ -444,16 +569,19 @@
 
       const rawFields = item.fields || {};
       const scoreVal = rawFields.Score;
-      const scorePillHtml =
-        scoreVal !== undefined && scoreVal !== null
-          ? `<span class="mol-score-pill">Score ${escapeHtml(scoreVal)}</span>`
-          : "";
+      const topScoreVal = rawFields.top_score;
+      let scorePillHtml = "";
+      if (scoreVal !== undefined && scoreVal !== null) {
+        scorePillHtml = `<span class="mol-score-pill">Score ${escapeHtml(scoreVal)}</span>`;
+      } else if (topScoreVal !== undefined && topScoreVal !== null) {
+        scorePillHtml = `<span class="mol-score-pill">State ${escapeHtml(topScoreVal)}</span>`;
+      }
 
       const fieldsHtml = Object.entries(rawFields)
-        .filter(([k]) => k !== "Rank" && k !== "Score")
+        .filter(([k]) => k !== "Rank" && k !== "Score" && k !== "top_score")
         .map(
           ([k, v]) =>
-            `<div class="mol-field-item"><span class="mol-field-key">${escapeHtml(k)}</span><span class="mol-field-val">${escapeHtml(v)}</span></div>`
+            `<div class="mol-field-item"><span class="mol-field-key">${escapeHtml(CARD_FIELD_LABELS[k] || k)}</span><span class="mol-field-val">${escapeHtml(v)}</span></div>`
         )
         .join("");
 
@@ -511,6 +639,24 @@
         show($("route-error"));
       });
     }, 200);
+  });
+
+  $("mol-status-filter").addEventListener("change", () => {
+    state.statusFilter = $("mol-status-filter").value;
+    state.page = 1;
+    loadMolecules(false).catch((err) => {
+      $("route-error").textContent = err.message;
+      show($("route-error"));
+    });
+  });
+
+  $("mol-file-filter").addEventListener("change", () => {
+    state.sourceFileFilter = $("mol-file-filter").value;
+    state.page = 1;
+    loadMolecules(false).catch((err) => {
+      $("route-error").textContent = err.message;
+      show($("route-error"));
+    });
   });
 
   $("mol-sort").addEventListener("change", () => {
@@ -673,9 +819,23 @@
       }
       routeSel.dataset.rowIdx = data.row_idx !== null ? String(data.row_idx) : "";
       routeSel.dataset.smiles = data.smiles || "";
+      state.activeRouteIdx = data.route_idx;
+
+      const popoutBtn = $("popout-route-btn");
+      if (popoutBtn) {
+        popoutBtn.dataset.rowIdx = data.row_idx !== null && data.row_idx !== undefined ? String(data.row_idx) : "";
+        popoutBtn.dataset.smiles = data.smiles || "";
+        popoutBtn.dataset.routeIdx = data.route_idx !== null && data.route_idx !== undefined ? String(data.route_idx) : "";
+        popoutBtn.dataset.rank = effectiveRank !== null && effectiveRank !== undefined ? String(effectiveRank) : "";
+      }
       show($("route-actions"));
 
       $("download-route-btn").href = `${active.image_url}&download=true`;
+      if ($("download-route-svg-btn")) {
+        $("download-route-svg-btn").href = active.svg_url
+          ? `${active.svg_url}&download=true`
+          : "#";
+      }
 
       // Header status & vendor badges
       let statusCls = "status-unsolved";
@@ -801,6 +961,39 @@
     const smiles = sel.dataset.smiles || null;
     loadRoute({ rowIdx, smiles, routeIdx, rank: state.selectedRank });
   });
+
+  if ($("popout-route-btn")) {
+    $("popout-route-btn").addEventListener("click", () => {
+      if (!state.sessionId) return;
+      const btn = $("popout-route-btn");
+      const params = new URLSearchParams();
+      if (btn.dataset.rowIdx !== "") {
+        params.set("row_idx", btn.dataset.rowIdx);
+      } else if (btn.dataset.smiles || state.selectedSmiles) {
+        params.set("smiles", btn.dataset.smiles || state.selectedSmiles);
+      }
+      if (btn.dataset.routeIdx !== "") {
+        params.set("route_idx", btn.dataset.routeIdx);
+      }
+      if (btn.dataset.rank !== "") {
+        params.set("rank", btn.dataset.rank);
+      }
+
+      const popoutUrl = `/sessions/${encodeURIComponent(state.sessionId)}/route/popout?${params.toString()}`;
+      const targetKey = btn.dataset.rowIdx !== "" ? `row_${btn.dataset.rowIdx}` : "manual";
+      const winName = `azf_route_${state.sessionId}_${targetKey}`;
+      const win = window.open(
+        popoutUrl,
+        winName,
+        "popup=yes,width=1240,height=840,resizable=yes,scrollbars=yes"
+      );
+      if (!win) {
+        window.open(popoutUrl, "_blank");
+      } else {
+        win.focus();
+      }
+    });
+  }
 
   // ---- Global Statistics ----
   function renderStatsKpis(data) {
@@ -1012,6 +1205,7 @@
       if (!fsState.selectedPath) return;
       $("csv-path").value = fsState.selectedPath;
       syncPathInputDisplay($("csv-path"));
+      syncCsvOptionalState();
       hide($("fs-modal"));
       suggestOutputDir(fsState.selectedPath);
     } else {
@@ -1022,6 +1216,12 @@
   }
 
   $("browse-csv-btn").addEventListener("click", () => openFsModal("csv"));
+  $("clear-csv-btn").addEventListener("click", () => {
+    $("csv-path").value = "";
+    $("sibling-hint").textContent = "";
+    syncPathInputDisplay($("csv-path"));
+    syncCsvOptionalState();
+  });
   $("browse-dir-btn").addEventListener("click", () => openFsModal("dir"));
   $("fs-up-btn").addEventListener("click", () => {
     if (fsState.parentPath) loadFsDirectory(fsState.parentPath);
@@ -1041,11 +1241,16 @@
   window.addEventListener("scroll", hideColHelpPopover, true);
   window.addEventListener("resize", hideColHelpPopover);
 
+  $("csv-path").addEventListener("input", () => syncCsvOptionalState());
   $("csv-path").addEventListener("blur", () => {
     syncPathInputDisplay($("csv-path"));
+    syncCsvOptionalState();
     suggestOutputDir($("csv-path").value);
   });
-  $("csv-path").addEventListener("change", () => syncPathInputDisplay($("csv-path")));
+  $("csv-path").addEventListener("change", () => {
+    syncPathInputDisplay($("csv-path"));
+    syncCsvOptionalState();
+  });
   $("azf-dir").addEventListener("blur", () => syncPathInputDisplay($("azf-dir")));
   $("azf-dir").addEventListener("change", () => syncPathInputDisplay($("azf-dir")));
 
@@ -1057,6 +1262,7 @@
 
   syncPathInputDisplay($("csv-path"));
   syncPathInputDisplay($("azf-dir"));
+  syncCsvOptionalState();
   if ($("csv-path").value.trim() && !$("azf-dir").value.trim()) {
     suggestOutputDir($("csv-path").value);
   }

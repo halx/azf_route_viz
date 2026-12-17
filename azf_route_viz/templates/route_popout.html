@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Synthesis Route Pop-Out — AiZynthFinder Route Visualizer v{{ app_version }}</title>
+  <link rel="stylesheet" href="/static/styles.css?v={{ asset_version }}" />
+</head>
+<body
+  class="popout-body"
+  data-session-id="{{ session_id }}"
+  data-row-idx="{{ row_idx }}"
+  data-smiles="{{ smiles }}"
+  data-route-idx="{{ route_idx }}"
+  data-rank="{{ rank }}"
+>
+  <header class="popout-header">
+    <div class="popout-header-left">
+      <h1>Synthesis Route</h1>
+      <span id="popout-target-pill" class="target-pill hidden"></span>
+      <span id="popout-status-badge" class="status-badge hidden"></span>
+      <span id="popout-vendor-badge" class="vendor-badge hidden"></span>
+      <span id="popout-source-file" class="popout-source-pill hidden"></span>
+    </div>
+    <div class="popout-header-actions">
+      <select id="popout-route-select" class="hidden" aria-label="Select stored route"></select>
+      <div class="popout-zoom-group" role="group" aria-label="Diagram zoom controls">
+        <button type="button" class="btn btn-secondary btn-sm" id="popout-zoom-out" title="Zoom out">−</button>
+        <span id="popout-zoom-label" class="popout-zoom-label">Fit</span>
+        <button type="button" class="btn btn-secondary btn-sm" id="popout-zoom-in" title="Zoom in">+</button>
+        <button type="button" class="btn btn-secondary btn-sm" id="popout-zoom-fit" title="Fit diagram to viewport">Fit</button>
+      </div>
+      <a id="popout-download-png" class="btn btn-secondary btn-sm hidden" href="#" download>Download PNG</a>
+      <a id="popout-download-svg" class="btn btn-secondary btn-sm hidden" href="#" download>Download SVG</a>
+      <button
+        type="button"
+        class="btn btn-secondary btn-sm hidden"
+        id="popout-toggle-details"
+        aria-expanded="false"
+        aria-controls="popout-details-drawer"
+      >
+        Details ▾
+      </button>
+    </div>
+  </header>
+
+  <div id="popout-smiles-bar" class="popout-smiles-bar hidden">
+    <span class="popout-smiles-label">Target SMILES:</span>
+    <code id="popout-smiles" class="popout-smiles-code"></code>
+  </div>
+
+  <main class="popout-main">
+    <div id="popout-loading" class="loading-box">Loading synthesis route…</div>
+    <div id="popout-error" class="alert alert-error hidden" role="alert"></div>
+    <div id="popout-not-found" class="alert alert-warn hidden"></div>
+
+    <div id="popout-diagram-shell" class="popout-diagram-shell hidden">
+      <div id="popout-canvas" class="popout-canvas fit-mode">
+        <img id="popout-route-image" alt="AiZynthFinder synthesis route (vector SVG)" />
+      </div>
+      <div class="border-legend popout-legend">
+        <span class="legend-item">
+          <span class="legend-dot legend-dot-instock"></span>In stock
+        </span>
+        <span class="legend-item">
+          <span class="legend-dot legend-dot-nonstock"></span>Not in stock / unresolved leaf
+        </span>
+        <span class="legend-item">
+          <span class="legend-dot legend-dot-rxn"></span>Disconnection: <code>p</code> = policy probability, <code>n</code> = library occurrence
+        </span>
+      </div>
+    </div>
+
+    <section id="popout-details-drawer" class="popout-details-drawer hidden" aria-label="Route details">
+      <nav class="browser-tabs browser-tabs-sub" id="popout-detail-tabs" role="tablist" aria-label="Pop-Out Route Details">
+        <button
+          type="button"
+          class="browser-tab active"
+          id="popout-tab-scores"
+          data-popout-tab="scores"
+          role="tab"
+          aria-selected="true"
+          aria-controls="popout-panel-scores"
+        >
+          <span>Scores &amp; Summary</span>
+        </button>
+        <button
+          type="button"
+          class="browser-tab"
+          id="popout-tab-precursors"
+          data-popout-tab="precursors"
+          role="tab"
+          aria-selected="false"
+          aria-controls="popout-panel-precursors"
+        >
+          <span>Precursors</span>
+          <span class="tab-badge" id="popout-count-precursors">0</span>
+        </button>
+        <button
+          type="button"
+          class="browser-tab"
+          id="popout-tab-reactions"
+          data-popout-tab="reactions"
+          role="tab"
+          aria-selected="false"
+          aria-controls="popout-panel-reactions"
+        >
+          <span>Reaction Steps</span>
+          <span class="tab-badge" id="popout-count-reactions">0</span>
+        </button>
+        <button
+          type="button"
+          class="browser-tab"
+          id="popout-tab-stored_routes"
+          data-popout-tab="stored_routes"
+          role="tab"
+          aria-selected="false"
+          aria-controls="popout-panel-stored_routes"
+        >
+          <span>Stored Routes</span>
+          <span class="tab-badge" id="popout-count-stored_routes">0</span>
+        </button>
+      </nav>
+      <div class="browser-tab-surface route-tab-surface">
+        <div id="popout-panel-scores" class="tab-panel" role="tabpanel" aria-labelledby="popout-tab-scores">
+          <div id="popout-scores-bar" class="route-scores-bar hidden"></div>
+          <div class="detail-subsection">
+            <div class="detail-subsection-header">
+              <h3>Route Scores</h3>
+            </div>
+            <div class="table-scroll" id="popout-table-route_scores"></div>
+          </div>
+          <div class="detail-subsection">
+            <div class="detail-subsection-header">
+              <h3>Target &amp; Search Summary</h3>
+            </div>
+            <div class="table-scroll" id="popout-table-target_summary"></div>
+          </div>
+        </div>
+        <div id="popout-panel-precursors" class="tab-panel hidden" role="tabpanel" aria-labelledby="popout-tab-precursors">
+          <div class="table-scroll" id="popout-table-precursors"></div>
+        </div>
+        <div id="popout-panel-reactions" class="tab-panel hidden" role="tabpanel" aria-labelledby="popout-tab-reactions">
+          <div class="table-scroll" id="popout-table-reactions"></div>
+        </div>
+        <div id="popout-panel-stored_routes" class="tab-panel hidden" role="tabpanel" aria-labelledby="popout-tab-stored_routes">
+          <p class="tab-helper-note">Click any stored route row to switch the displayed diagram.</p>
+          <div class="table-scroll" id="popout-table-stored_routes"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/popout.js?v={{ asset_version }}"></script>
+</body>
+</html>

@@ -16,9 +16,12 @@ import pandas as pd
 
 from azf_route_viz.core import (
     DEFAULT_IN_STOCK_COLORS,
+    STATUS_ORDER,
     AiZynthOutputIndex,
     RouteLookupResult,
+    _batch_display_label,
     _build_stock_highlight_html,
+    _natural_sort_key,
     classify_route_status,
     classify_target_status,
     collect_global_statistics,
@@ -32,6 +35,7 @@ from azf_route_viz.core import (
     extract_route_stock_usage,
     figure_to_png_bytes,
     inspect_json_schema,
+    load_molecules_from_json,
     load_top_molecules,
     pil_image_to_png_bytes,
     plot_global_statistics,
@@ -39,6 +43,7 @@ from azf_route_viz.core import (
     plot_stock_statistics,
     render_molecule_svg,
     render_route_image,
+    render_route_svg,
     select_default_route_idx,
     select_mols2grid_columns,
     summarize_batch_statistics,
@@ -240,33 +245,43 @@ class StatsBundle:
 
 @dataclass
 class DatasetSession:
-    """In-memory session holding loaded CSV molecules, JSON index, and caches."""
+    """In-memory session holding loaded molecules (CSV or JSON-only), JSON index, and caches."""
 
     session_id: str
-    csv_path: Path
+    csv_path: Optional[Path]
     azf_output_dir: Path
-    top_n: int
+    top_n: Optional[int]
     top_df: pd.DataFrame
     azf_index: AiZynthOutputIndex
     card_columns: list[str]
     tooltip_columns: list[str]
     stats_future: Future[StatsBundle]
+    source_files: list[str] = field(default_factory=list)
     svg_cache: dict[str, str] = field(default_factory=dict)
     route_status_cache: dict[tuple[str, Optional[int]], str] = field(default_factory=dict)
     route_png_cache: dict[tuple[str, int, str, str], bytes] = field(default_factory=dict)
+    route_svg_cache: dict[tuple[str, int, str, str], str] = field(default_factory=dict)
     cache_lock: threading.Lock = field(default_factory=threading.Lock)
 
+    @property
+    def has_csv(self) -> bool:
+        return self.csv_path is not None
 
-def _compute_stats_bundle(azf_index: AiZynthOutputIndex) -> StatsBundle:
+
+def _compute_stats_bundle(
+    azf_index: AiZynthOutputIndex,
+    stats_df: Optional[pd.DataFrame] = None,
+) -> StatsBundle:
     """Compute global & stock statistics tables and PNG dashboards."""
-    try:
-        stats_df = collect_global_statistics(azf_index)
-    except (json.JSONDecodeError, OSError, EOFError, ValueError) as exc:
-        raise ServiceError(
-            422,
-            "corrupt_json",
-            f"Failed to read AiZynthFinder JSON files in {azf_index.output_dir}: {exc}",
-        ) from exc
+    if stats_df is None:
+        try:
+            stats_df = collect_global_statistics(azf_index)
+        except (json.JSONDecodeError, OSError, EOFError, ValueError) as exc:
+            raise ServiceError(
+                422,
+                "corrupt_json",
+                f"Failed to read AiZynthFinder JSON files in {azf_index.output_dir}: {exc}",
+            ) from exc
 
     status_df, numeric_df = summarize_global_statistics(stats_df)
     batch_df = summarize_batch_statistics(stats_df)
@@ -334,20 +349,11 @@ class SessionStore:
 
     def create_session(
         self,
-        csv_path: str,
-        azf_output_dir: str,
-        top_n: int = 50,
+        csv_path: Optional[str] = None,
+        azf_output_dir: str = "",
+        top_n: Optional[int] = 50,
     ) -> dict[str, Any]:
-        if not (1 <= int(top_n) <= MAX_TOP_N):
-            raise ServiceError(
-                422,
-                "invalid_top_n",
-                f"top_n must be between 1 and {MAX_TOP_N}, got {top_n}.",
-            )
-
-        csv_p = validate_path(
-            csv_path, allowed_root=self.allowed_root, must_exist=True, expect_file=True
-        )
+        csv_raw = csv_path.strip() if isinstance(csv_path, str) else ""
         azf_d = validate_path(
             azf_output_dir, allowed_root=self.allowed_root, must_exist=True, expect_dir=True
         )
@@ -360,45 +366,85 @@ class SessionStore:
                 f"No *.json or *.json.gz files found in {azf_d}.",
             )
 
-        try:
-            top_df = load_top_molecules(csv_p, top_n=int(top_n))
-        except KeyError as exc:
-            raise ServiceError(422, "missing_csv_columns", str(exc)) from exc
-        except (
-            pd.errors.ParserError,
-            pd.errors.EmptyDataError,
-            UnicodeDecodeError,
-            OSError,
-            ValueError,
-        ) as exc:
-            raise ServiceError(
-                400, "invalid_csv", f"Failed to read CSV {csv_p}: {exc}"
-            ) from exc
+        azf_index = AiZynthOutputIndex(azf_d)
+        source_files = [p.name for p in azf_index.files]
 
-        if top_df.empty:
-            raise ServiceError(
-                422,
-                "no_valid_molecules",
-                f"No valid molecules remained in {csv_p.name} after filtering SMILES_state != 0.",
+        if csv_raw:
+            eff_top_n = 50 if top_n is None else int(top_n)
+            if not (1 <= eff_top_n <= MAX_TOP_N):
+                raise ServiceError(
+                    422,
+                    "invalid_top_n",
+                    f"top_n must be between 1 and {MAX_TOP_N}, got {top_n}.",
+                )
+
+            csv_p: Optional[Path] = validate_path(
+                csv_raw, allowed_root=self.allowed_root, must_exist=True, expect_file=True
             )
 
-        azf_index = AiZynthOutputIndex(azf_d)
+            try:
+                top_df = load_top_molecules(csv_p, top_n=eff_top_n)
+            except KeyError as exc:
+                raise ServiceError(422, "missing_csv_columns", str(exc)) from exc
+            except (
+                pd.errors.ParserError,
+                pd.errors.EmptyDataError,
+                UnicodeDecodeError,
+                OSError,
+                ValueError,
+            ) as exc:
+                raise ServiceError(
+                    400, "invalid_csv", f"Failed to read CSV {csv_p}: {exc}"
+                ) from exc
+
+            if top_df.empty:
+                raise ServiceError(
+                    422,
+                    "no_valid_molecules",
+                    f"No valid molecules remained in {csv_p.name} after filtering SMILES_state != 0.",
+                )
+
+            session_top_n: Optional[int] = eff_top_n
+            stats_future = self._executor.submit(_compute_stats_bundle, azf_index)
+        else:
+            csv_p = None
+            session_top_n = None
+            try:
+                stats_df = collect_global_statistics(azf_index)
+            except (json.JSONDecodeError, OSError, EOFError, ValueError) as exc:
+                raise ServiceError(
+                    422,
+                    "corrupt_json",
+                    f"Failed to read AiZynthFinder JSON files in {azf_d}: {exc}",
+                ) from exc
+
+            top_df = load_molecules_from_json(stats_df, top_n=None)
+            if top_df.empty:
+                raise ServiceError(
+                    422,
+                    "no_valid_molecules",
+                    f"No target molecules found in AiZynthFinder JSON files in {azf_d.name}.",
+                )
+            stats_future = self._executor.submit(
+                _compute_stats_bundle, azf_index, stats_df
+            )
+
         subset_cols, tooltip_cols = select_mols2grid_columns(top_df)
         card_cols = [c for c in subset_cols if c != "img"]
 
         session_id = uuid.uuid4().hex[:12]
-        stats_future = self._executor.submit(_compute_stats_bundle, azf_index)
 
         session = DatasetSession(
             session_id=session_id,
             csv_path=csv_p,
             azf_output_dir=azf_d,
-            top_n=int(top_n),
+            top_n=session_top_n,
             top_df=top_df,
             azf_index=azf_index,
             card_columns=card_cols,
             tooltip_columns=tooltip_cols,
             stats_future=stats_future,
+            source_files=source_files,
         )
 
         with self._lock:
@@ -410,12 +456,16 @@ class SessionStore:
 
         return {
             "session_id": session_id,
-            "csv_path": str(csv_p),
-            "csv_name": csv_p.name,
+            "mode": "csv" if csv_p is not None else "json_only",
+            "has_csv": csv_p is not None,
+            "csv_path": str(csv_p) if csv_p is not None else None,
+            "csv_name": csv_p.name if csv_p is not None else None,
             "azf_output_dir": str(azf_d),
-            "top_n": int(top_n),
+            "azf_dir_name": azf_d.name,
+            "top_n": session_top_n,
             "molecule_count": len(top_df),
             "batch_file_count": len(azf_index.files),
+            "source_files": source_files,
             "card_columns": card_cols,
             "tooltip_columns": tooltip_cols,
             "stats_status": "ready" if stats_future.done() else "computing",
@@ -491,6 +541,8 @@ class SessionStore:
         search: Optional[str] = None,
         sort_by: Optional[str] = None,
         sort_dir: str = "asc",
+        status: Optional[str] = None,
+        source_file: Optional[str] = None,
     ) -> dict[str, Any]:
         if page < 1:
             raise ServiceError(422, "invalid_page", "page must be >= 1.")
@@ -499,13 +551,50 @@ class SessionStore:
         if sort_dir not in ("asc", "desc"):
             raise ServiceError(422, "invalid_sort_dir", "sort_dir must be 'asc' or 'desc'.")
 
+        status_filter: Optional[str] = None
+        if status and status.strip():
+            status_filter = status.strip().lower()
+            if status_filter not in STATUS_ORDER:
+                raise ServiceError(
+                    422,
+                    "invalid_status_filter",
+                    f"Unknown status filter {status!r}; expected one of {', '.join(STATUS_ORDER)}.",
+                )
+
         session = self.get_session(session_id)
         df = session.top_df.copy()
         df["_row_idx"] = df.index
 
+        if source_file and source_file.strip():
+            file_filter = source_file.strip()
+            if "source_file" in df.columns:
+                df = df[df["source_file"].astype(str) == file_filter]
+
+        if status_filter is not None:
+            if "status" in df.columns:
+                df = df[df["status"].astype(str).str.lower() == status_filter]
+            else:
+                keep_mask: list[bool] = []
+                for _, row in df.iterrows():
+                    smi = str(row["SMILES"]).strip()
+                    step_hint = (
+                        int(row["step"])
+                        if ("step" in row.index and pd.notna(row["step"]))
+                        else None
+                    )
+                    keep_mask.append(
+                        self._get_or_resolve_route_status(session, smi, step_hint)
+                        == status_filter
+                    )
+                df = df[keep_mask]
+
         if search and search.strip():
             term = search.strip().lower()
-            search_cols = [c for c in ("SMILES", "Rank", "step") if c in df.columns]
+            search_cols = [
+                c
+                for c in ("SMILES", "Rank", "step", "source_file", "status")
+                if c in df.columns
+            ]
             if search_cols:
                 mask = pd.Series(False, index=df.index)
                 for col in search_cols:
@@ -522,9 +611,17 @@ class SessionStore:
                     "invalid_sort_column",
                     f"Unknown sort column {sort_col!r}.",
                 )
-            df = df.sort_values(
-                by=sort_col, ascending=(sort_dir == "asc"), kind="mergesort"
-            )
+            if sort_col == "source_file":
+                df = df.sort_values(
+                    by=sort_col,
+                    ascending=(sort_dir == "asc"),
+                    kind="mergesort",
+                    key=lambda s: s.map(_natural_sort_key),
+                )
+            else:
+                df = df.sort_values(
+                    by=sort_col, ascending=(sort_dir == "asc"), kind="mergesort"
+                )
 
         total_items = int(len(df))
         total_pages = max(1, (total_items + page_size - 1) // page_size)
@@ -535,12 +632,15 @@ class SessionStore:
         items: list[dict[str, Any]] = []
         for _, row in page_df.iterrows():
             smi = str(row["SMILES"]).strip()
-            step_hint = (
-                int(row["step"])
-                if ("step" in row.index and pd.notna(row["step"]))
-                else None
-            )
-            route_status = self._get_or_resolve_route_status(session, smi, step_hint)
+            if "status" in row.index and pd.notna(row["status"]):
+                route_status = str(row["status"])
+            else:
+                step_hint = (
+                    int(row["step"])
+                    if ("step" in row.index and pd.notna(row["step"]))
+                    else None
+                )
+                route_status = self._get_or_resolve_route_status(session, smi, step_hint)
             svg = self._get_or_render_svg(session, smi)
             fields_map = {
                 col: _format_card_value(col, row[col])
@@ -588,7 +688,7 @@ class SessionStore:
                 "Either row_idx or smiles must be provided.",
             )
 
-        csv_row: Optional[pd.Series] = None
+        matched_row: Optional[pd.Series] = None
         resolved_row_idx: Optional[int] = None
         if row_idx is not None:
             if not (0 <= row_idx < len(session.top_df)):
@@ -597,25 +697,38 @@ class SessionStore:
                     "invalid_row_idx",
                     f"row_idx={row_idx} is out of range (0..{len(session.top_df) - 1}).",
                 )
-            csv_row = session.top_df.iloc[row_idx]
+            matched_row = session.top_df.iloc[row_idx]
             resolved_row_idx = int(row_idx)
-            query_smiles = str(csv_row["SMILES"]).strip()
+            query_smiles = str(matched_row["SMILES"]).strip()
         else:
             assert smiles is not None
             query_smiles = smiles.strip()
             matches = session.top_df[session.top_df["SMILES"] == query_smiles]
             if not matches.empty:
                 resolved_row_idx = int(matches.index[0])
-                csv_row = matches.iloc[0]
+                matched_row = matches.iloc[0]
 
         step_hint = (
-            int(csv_row["step"])
-            if (csv_row is not None and "step" in csv_row.index and pd.notna(csv_row["step"]))
+            int(matched_row["step"])
+            if (matched_row is not None and "step" in matched_row.index and pd.notna(matched_row["step"]))
+            else None
+        )
+        source_file_hint = (
+            str(matched_row["source_file"]).strip()
+            if (
+                matched_row is not None
+                and "source_file" in matched_row.index
+                and pd.notna(matched_row["source_file"])
+            )
             else None
         )
 
         try:
-            result = session.azf_index.find(query_smiles, step_hint=step_hint)
+            result = session.azf_index.find(
+                query_smiles,
+                step_hint=step_hint,
+                source_file_hint=source_file_hint,
+            )
         except (json.JSONDecodeError, OSError, EOFError, ValueError) as exc:
             raise ServiceError(
                 422,
@@ -623,6 +736,7 @@ class SessionStore:
                 f"Failed to read AiZynthFinder JSON during lookup: {exc}",
             ) from exc
 
+        csv_row = matched_row if session.has_csv else None
         return query_smiles, resolved_row_idx, csv_row, result
 
     def get_route(
@@ -790,6 +904,7 @@ class SessionStore:
                 "in_stock_color": DEFAULT_IN_STOCK_COLORS[True],
                 "not_in_stock_color": DEFAULT_IN_STOCK_COLORS[False],
                 "image_url": f"/api/sessions/{session.session_id}/route/image?{img_query}",
+                "svg_url": f"/api/sessions/{session.session_id}/route/svg?{img_query}",
             },
             "tables": {
                 "route_scores": dataframe_to_table_payload(route_scores_df),
@@ -801,16 +916,14 @@ class SessionStore:
             },
         }
 
-    def get_route_image(
+    def _resolve_route_tree(
         self,
-        session_id: str,
-        row_idx: Optional[int] = None,
-        smiles: Optional[str] = None,
-        route_idx: Optional[int] = None,
-        in_stock_color: str = "green",
-        not_in_stock_color: str = "orange",
-    ) -> tuple[bytes, str]:
-        session = self.get_session(session_id)
+        session: DatasetSession,
+        row_idx: Optional[int],
+        smiles: Optional[str],
+        route_idx: Optional[int],
+    ) -> tuple[RouteLookupResult, int, dict[str, Any]]:
+        """Resolve the target lookup and validated ``(active_idx, tree_dict)``."""
         _, _, _, result = self._resolve_target_lookup(
             session, row_idx=row_idx, smiles=smiles
         )
@@ -833,6 +946,22 @@ class SessionStore:
                 )
             active_idx = int(route_idx)
 
+        return result, active_idx, trees[active_idx]
+
+    def get_route_image(
+        self,
+        session_id: str,
+        row_idx: Optional[int] = None,
+        smiles: Optional[str] = None,
+        route_idx: Optional[int] = None,
+        in_stock_color: str = "green",
+        not_in_stock_color: str = "orange",
+    ) -> tuple[bytes, str]:
+        session = self.get_session(session_id)
+        result, active_idx, tree_dict = self._resolve_route_tree(
+            session, row_idx=row_idx, smiles=smiles, route_idx=route_idx
+        )
+
         cache_key = (
             result.matched_target,
             active_idx,
@@ -846,7 +975,7 @@ class SessionStore:
 
         with self._render_lock:
             img = render_route_image(
-                trees[active_idx],
+                tree_dict,
                 in_stock_colors={True: in_stock_color, False: not_in_stock_color},
                 show_all=True,
             )
@@ -855,6 +984,42 @@ class SessionStore:
         with session.cache_lock:
             session.route_png_cache[cache_key] = png_bytes
         return png_bytes, f"route_{active_idx}.png"
+
+    def get_route_svg(
+        self,
+        session_id: str,
+        row_idx: Optional[int] = None,
+        smiles: Optional[str] = None,
+        route_idx: Optional[int] = None,
+        in_stock_color: str = "green",
+        not_in_stock_color: str = "orange",
+    ) -> tuple[str, str]:
+        session = self.get_session(session_id)
+        result, active_idx, tree_dict = self._resolve_route_tree(
+            session, row_idx=row_idx, smiles=smiles, route_idx=route_idx
+        )
+
+        cache_key = (
+            result.matched_target,
+            active_idx,
+            in_stock_color,
+            not_in_stock_color,
+        )
+        with session.cache_lock:
+            cached = session.route_svg_cache.get(cache_key)
+        if cached is not None:
+            return cached, f"route_{active_idx}.svg"
+
+        with self._render_lock:
+            svg_text = render_route_svg(
+                tree_dict,
+                in_stock_colors={True: in_stock_color, False: not_in_stock_color},
+                show_all=True,
+            )
+
+        with session.cache_lock:
+            session.route_svg_cache[cache_key] = svg_text
+        return svg_text, f"route_{active_idx}.svg"
 
     def _await_stats(self, session: DatasetSession) -> StatsBundle:
         try:
@@ -924,10 +1089,14 @@ class SessionStore:
 def _format_card_value(col: str, val: Any) -> str:
     if pd.isna(val):
         return "-"
-    if col in ("Score", "CAZP (raw)", "CAZP") and isinstance(val, (int, float)):
+    if col in ("Score", "CAZP (raw)", "CAZP", "top_score", "stock_availability") and isinstance(
+        val, (int, float)
+    ):
         return f"{float(val):.4f}"
-    if col in ("Rank", "step") and isinstance(val, (int, float)):
+    if col in ("Rank", "step", "n_steps") and isinstance(val, (int, float)):
         return str(int(val))
+    if col == "source_file":
+        return _batch_display_label(str(val))
     return str(val)
 
 

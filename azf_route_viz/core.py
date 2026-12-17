@@ -211,24 +211,191 @@ def select_mols2grid_columns(
 ) -> tuple[list[str], list[str]]:
     """Choose sensible ``subset`` and ``tooltip`` columns for molecule grid views."""
     subset: list[str] = ["img"]
-    for col in ("Rank", score_col, "CAZP (raw)", "CAZP", "step"):
-        if col in df.columns and col not in subset:
-            if col == "CAZP" and "CAZP (raw)" in subset:
-                continue
-            subset.append(col)
-
     tooltip: list[str] = [smiles_col]
-    preferred_extras = [
-        c
-        for c in df.columns
-        if c.endswith("(raw)")
-        or c in ("route_signature (CAZP)", "starting_materials (CAZP)", "Input_Scaffold", "R-groups")
-    ]
-    for col in preferred_extras:
-        if col not in tooltip and len(tooltip) < max_tooltip_cols:
-            tooltip.append(col)
+
+    if score_col in df.columns:
+        for col in ("Rank", score_col, "CAZP (raw)", "CAZP", "step"):
+            if col in df.columns and col not in subset:
+                if col == "CAZP" and "CAZP (raw)" in subset:
+                    continue
+                subset.append(col)
+
+        preferred_extras = [
+            c
+            for c in df.columns
+            if c.endswith("(raw)")
+            or c
+            in (
+                "route_signature (CAZP)",
+                "starting_materials (CAZP)",
+                "Input_Scaffold",
+                "R-groups",
+            )
+        ]
+        for col in preferred_extras:
+            if col not in tooltip and len(tooltip) < max_tooltip_cols:
+                tooltip.append(col)
+    elif "top_score" in df.columns:
+        for col in ("Rank", "top_score", "n_steps", "stock", "source_file"):
+            if col in df.columns and col not in subset:
+                subset.append(col)
+
+        json_tooltip_cols = (
+            "status",
+            "top_score",
+            "n_steps",
+            "stock",
+            "stock_availability",
+            "n_routes_solved",
+            "n_routes_total",
+            "n_stored_trees",
+            "first_solution_iteration",
+            "search_time",
+            "source_file",
+        )
+        for col in json_tooltip_cols:
+            if col in df.columns and col not in tooltip and len(tooltip) < max_tooltip_cols:
+                tooltip.append(col)
+    else:
+        for col in ("Rank", "step"):
+            if col in df.columns and col not in subset:
+                subset.append(col)
 
     return subset, tooltip
+
+
+def load_molecules_from_json(
+    source: str | Path | "AiZynthOutputIndex" | pd.DataFrame,
+    top_n: Optional[int] = None,
+) -> pd.DataFrame:
+    """Load unique target molecules directly from AiZynthFinder batch JSON outputs.
+
+    Parameters
+    ----------
+    source:
+        Directory path containing AiZynthFinder JSON files, an
+        :class:`AiZynthOutputIndex`, or a pre-collected ``stats_df`` DataFrame
+        from :func:`collect_global_statistics`.
+    top_n:
+        Optional positive limit. When ``None`` (the default), all unique targets
+        are returned.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Targets sorted by ``top_score`` descending (tie-broken by natural batch
+        file and record order), deduplicated by exact ``SMILES`` (keeping the
+        highest-``top_score`` occurrence), with a 1-based ``Rank`` column.
+    """
+    if top_n is not None and int(top_n) <= 0:
+        raise ValueError(f"top_n must be positive, got {top_n}")
+
+    stats_df = (
+        source.copy()
+        if isinstance(source, pd.DataFrame)
+        else collect_global_statistics(source)
+    )
+
+    columns = [
+        "Rank",
+        "SMILES",
+        "top_score",
+        "status",
+        "n_steps",
+        "stock",
+        "source_file",
+        "precursors_in_stock",
+        "precursors_total",
+        "stock_availability",
+        "n_routes_solved",
+        "n_routes_total",
+        "n_stored_trees",
+        "first_solution_iteration",
+        "total_iterations",
+        "search_time",
+        "first_solution_time",
+        "is_single_vendor",
+    ]
+    if stats_df.empty or "target" not in stats_df.columns:
+        return pd.DataFrame(columns=columns)
+
+    work = stats_df.dropna(subset=["target"]).copy()
+    work["SMILES"] = work["target"].astype(str).str.strip()
+    work = work[work["SMILES"] != ""].copy()
+    if work.empty:
+        return pd.DataFrame(columns=columns)
+
+    work["_orig_order"] = np.arange(len(work), dtype=int)
+    work["top_score"] = (
+        pd.to_numeric(work.get("state_score", 0.0), errors="coerce")
+        .fillna(0.0)
+        .astype(float)
+    )
+    work["n_steps"] = (
+        pd.to_numeric(work.get("n_steps", 0), errors="coerce")
+        .fillna(0)
+        .astype(int)
+    )
+    work["precursors_in_stock"] = (
+        pd.to_numeric(work.get("precursors_in_stock", 0), errors="coerce")
+        .fillna(0)
+        .astype(int)
+    )
+    work["precursors_total"] = (
+        pd.to_numeric(work.get("precursors_total", 0), errors="coerce")
+        .fillna(0)
+        .astype(int)
+    )
+    work["stock"] = (
+        work["precursors_in_stock"].astype(str)
+        + "/"
+        + work["precursors_total"].astype(str)
+    )
+    work["source_file"] = (
+        work["source_file"].astype(str)
+        if "source_file" in work.columns
+        else ""
+    )
+
+    if "status" not in work.columns:
+        work["status"] = "unsolved"
+    if "stock_availability" not in work.columns:
+        work["stock_availability"] = np.nan
+    for int_col in (
+        "n_routes_solved",
+        "n_routes_total",
+        "n_stored_trees",
+        "first_solution_iteration",
+        "total_iterations",
+    ):
+        work[int_col] = (
+            pd.to_numeric(work.get(int_col, 0), errors="coerce")
+            .fillna(0)
+            .astype(int)
+        )
+    for float_col in ("search_time", "first_solution_time"):
+        work[float_col] = (
+            pd.to_numeric(work.get(float_col, 0.0), errors="coerce")
+            .fillna(0.0)
+            .astype(float)
+        )
+    work["is_single_vendor"] = (
+        work["is_single_vendor"].astype(bool)
+        if "is_single_vendor" in work.columns
+        else False
+    )
+
+    work = work.sort_values(
+        by=["top_score", "_orig_order"], ascending=[False, True], kind="mergesort"
+    )
+    deduped = work.drop_duplicates(subset=["SMILES"], keep="first")
+    if top_n is not None:
+        deduped = deduped.head(int(top_n))
+
+    non_rank_cols = [c for c in columns if c != "Rank"]
+    out = deduped[non_rank_cols].reset_index(drop=True)
+    out.insert(0, "Rank", range(1, len(out) + 1))
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -245,11 +412,12 @@ def _open_json_file(path: Path) -> dict[str, Any]:
         return json.load(fh)
 
 
-def _natural_sort_key(path: Path | str) -> list[Any]:
+def _natural_sort_key(path: Path | str) -> list[tuple[int, Any]]:
     name = path.name if isinstance(path, Path) else str(path)
     return [
-        int(tok) if tok.isdigit() else tok.lower()
+        (0, int(tok)) if tok.isdigit() else (1, tok.lower())
         for tok in re.split(r"(\d+)", name)
+        if tok
     ]
 
 
@@ -394,6 +562,7 @@ class AiZynthOutputIndex:
         self,
         smiles: str,
         step_hint: Optional[int] = None,
+        source_file_hint: Optional[str | Path] = None,
         allow_canonical_fallback: bool = True,
     ) -> Optional[RouteLookupResult]:
         """Look up ``smiles`` across batch JSON outputs."""
@@ -404,6 +573,18 @@ class AiZynthOutputIndex:
         canonical_query = (
             canonicalize_smiles(query) if allow_canonical_fallback else None
         )
+
+        # 0. Direct fast path via known source batch filename (e.g. JSON-only dedup winner)
+        if source_file_hint is not None:
+            hint_name = Path(source_file_hint).name.strip()
+            if hint_name:
+                candidate = self.output_dir / hint_name
+                if candidate.is_file():
+                    hit = self._search_single_file(
+                        candidate, query, canonical_query=canonical_query
+                    )
+                    if hit is not None:
+                        return hit
 
         # 1. Fast path via REINVENT step -> output-{step}.json.gz / .json
         if step_hint is not None:
@@ -552,10 +733,12 @@ def summarize_target_record(
         ("Source File", result.source_file.name),
     ]
 
-    if csv_row is not None:
-        if "Rank" in csv_row.index:
+    if csv_row is not None and any(
+        c in csv_row.index for c in ("Score", "CAZP (raw)", "CAZP", "step")
+    ):
+        if "Rank" in csv_row.index and pd.notna(csv_row["Rank"]):
             rows.append(("REINVENT Rank", int(csv_row["Rank"])))
-        if "Score" in csv_row.index:
+        if "Score" in csv_row.index and pd.notna(csv_row["Score"]):
             rows.append(("REINVENT Score", round(float(csv_row["Score"]), 5)))
         if "CAZP (raw)" in csv_row.index and pd.notna(csv_row["CAZP (raw)"]):
             rows.append(("REINVENT CAZP (raw)", round(float(csv_row["CAZP (raw)"]), 5)))
@@ -1042,6 +1225,389 @@ def render_route_image(
 
     factory = _AnnotatedRouteImageFactory()
     return factory.image
+
+
+def _format_svg_color(color: Any) -> str:
+    """Convert an RGB tuple or CSS color name into an escaped SVG color string."""
+    if (
+        isinstance(color, (tuple, list))
+        and len(color) == 3
+        and all(isinstance(c, (int, float)) for c in color)
+    ):
+        r, g, b = (max(0, min(255, int(round(c)))) for c in color)
+        return f"rgb({r},{g},{b})"
+    return html.escape(str(color), quote=True)
+
+
+def render_route_svg(
+    tree_dict: dict[str, Any],
+    in_stock_colors: Optional[dict[bool, Any]] = None,
+    show_all: bool = True,
+    annotate_reactions: bool = True,
+) -> str:
+    """Render an AiZynthFinder route dictionary as a standalone vector SVG string."""
+    from aizynthfinder.reactiontree import ReactionTree
+    from rdkit.Chem import rdDepictor
+    from rdkit.Chem.Draw import rdMolDraw2D
+
+    colors = (
+        dict(DEFAULT_IN_STOCK_COLORS)
+        if in_stock_colors is None
+        else dict(in_stock_colors)
+    )
+    rtree = ReactionTree.from_dict(tree_dict)
+    route_dict = rtree.to_dict()
+
+    mol_entries: list[tuple[str, bool]] = []
+    seen_smiles: set[str] = set()
+
+    def _collect_mols(node: dict[str, Any]) -> None:
+        if node.get("type") == "mol":
+            if not (node.get("hide", False) and not show_all):
+                smi = node.get("smiles", "")
+                if smi not in seen_smiles:
+                    seen_smiles.add(smi)
+                    mol_entries.append((smi, bool(node.get("in_stock", False))))
+        for ch in node.get("children") or []:
+            _collect_mols(ch)
+
+    _collect_mols(route_dict)
+
+    rendered_mols: dict[str, dict[str, Any]] = {}
+    for idx_m, (smi, in_stock) in enumerate(mol_entries):
+        mol = Chem.MolFromSmiles(smi) if smi else None
+        raw_vb_x = 0.0
+        raw_vb_y = 0.0
+        raw_w = 140.0
+        raw_h = 50.0
+        inner_svg = ""
+        is_fallback = False
+
+        if mol is not None:
+            rdDepictor.Compute2DCoords(mol)
+            drawer = rdMolDraw2D.MolDraw2DSVG(-1, -1)
+            drawer.drawOptions().clearBackground = False
+            drawer.drawOptions().padding = 0.08
+            drawer.DrawMolecule(mol)
+            drawer.FinishDrawing()
+            raw_svg = drawer.GetDrawingText()
+
+            vb_match = re.search(
+                r"""viewBox=['"]([^'"]+)['"]""", raw_svg, flags=re.IGNORECASE
+            )
+            if vb_match:
+                parts = [float(p) for p in vb_match.group(1).strip().split()]
+                if len(parts) == 4:
+                    raw_vb_x, raw_vb_y, raw_w, raw_h = parts
+            raw_w = max(1.0, raw_w)
+            raw_h = max(1.0, raw_h)
+
+            body_match = re.search(
+                r"<svg\b[^>]*>(.*)</svg>", raw_svg, flags=re.DOTALL | re.IGNORECASE
+            )
+            inner_svg = body_match.group(1).strip() if body_match else ""
+            # Defensively namespace any element IDs to prevent cross-molecule collisions
+            prefix = f"m{idx_m}_"
+            found_ids = set(re.findall(r"""\bid=['"]([^'"]+)['"]""", inner_svg))
+            for old_id in found_ids:
+                new_id = f"{prefix}{old_id}"
+                inner_svg = inner_svg.replace(f'id="{old_id}"', f'id="{new_id}"')
+                inner_svg = inner_svg.replace(f"id='{old_id}'", f"id='{new_id}'")
+                inner_svg = inner_svg.replace(f"url(#{old_id})", f"url(#{new_id})")
+                inner_svg = inner_svg.replace(f'href="#{old_id}"', f'href="#{new_id}"')
+                inner_svg = inner_svg.replace(f"href='#{old_id}'", f"href='#{new_id}'")
+        else:
+            is_fallback = True
+            escaped_smi = html.escape(smi or "?")
+            raw_w = max(120.0, len(escaped_smi) * 8.0 + 20.0)
+            raw_h = 44.0
+            inner_svg = (
+                f'<text x="{raw_w / 2:.1f}" y="{raw_h / 2 + 5:.1f}" '
+                f'text-anchor="middle" font-family="monospace" font-size="13" '
+                f'fill="#0f172a">{escaped_smi}</text>'
+            )
+
+        frame_raw = colors.get(in_stock, DEFAULT_IN_STOCK_COLORS[in_stock])
+        rendered_mols[smi] = {
+            "raw_vb_x": raw_vb_x,
+            "raw_vb_y": raw_vb_y,
+            "raw_w": raw_w,
+            "raw_h": raw_h,
+            "inner_svg": inner_svg,
+            "frame_color": _format_svg_color(frame_raw),
+            "is_fallback": is_fallback,
+        }
+
+    max_dim = max(
+        (max(m["raw_w"], m["raw_h"]) for m in rendered_mols.values()),
+        default=1.0,
+    )
+    scale = min(1.0, 260.0 / max_dim) if max_dim > 0 else 1.0
+    mol_pad = 16.0
+    min_box_w = 56.0
+    min_box_h = 44.0
+
+    for m in rendered_mols.values():
+        draw_w = m["raw_w"] * scale
+        draw_h = m["raw_h"] * scale
+        m["draw_w"] = draw_w
+        m["draw_h"] = draw_h
+        m["box_w"] = max(min_box_w, draw_w + 2.0 * mol_pad)
+        m["box_h"] = max(min_box_h, draw_h + 2.0 * mol_pad)
+
+    annotation_font = _load_route_annotation_font(17)
+    measure_draw = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+    max_label_width = 0.0
+
+    def _measure_label_width(text: str) -> float:
+        try:
+            bb = measure_draw.textbbox((0, 0), text, font=annotation_font)
+            return float(bb[2] - bb[0])
+        except Exception:
+            return len(text) * 10.5
+
+    if annotate_reactions:
+        def _scan_labels(node: dict[str, Any]) -> None:
+            nonlocal max_label_width
+            if node.get("type") == "reaction":
+                prob_label, occ_label = _format_reaction_annotation_lines(
+                    node.get("metadata")
+                )
+                for lbl in (prob_label, occ_label):
+                    if lbl:
+                        max_label_width = max(max_label_width, _measure_label_width(lbl))
+            for ch in node.get("children") or []:
+                _scan_labels(ch)
+
+        _scan_labels(route_dict)
+
+    margin = 100.0
+    left_gap = margin / 2.0
+    circle_text_gap = 12.0
+    right_gap = (
+        max(margin - left_gap, circle_text_gap + max_label_width + 14.0)
+        if (annotate_reactions and max_label_width > 0)
+        else (margin - left_gap)
+    )
+    x_margin = left_gap + right_gap
+
+    def _extract_mol_tree(node: dict[str, Any]) -> dict[str, Any]:
+        smi = node["smiles"]
+        spec = rendered_mols[smi]
+        mol_node: dict[str, Any] = {
+            "smiles": smi,
+            "spec": spec,
+            "width": spec["box_w"],
+            "height": spec["box_h"],
+        }
+        rxn_children = node.get("children") or []
+        if rxn_children:
+            rxn_node = rxn_children[0]
+            mol_node["reaction_metadata"] = rxn_node.get("metadata") or {}
+            mol_node["children"] = [
+                _extract_mol_tree(grandchild)
+                for grandchild in (rxn_node.get("children") or [])
+                if not (grandchild.get("hide", False) and not show_all)
+            ]
+        return mol_node
+
+    def _add_effective_size(mol_node: dict[str, Any]) -> None:
+        children = mol_node.get("children", [])
+        for child in children:
+            _add_effective_size(child)
+        if children:
+            mol_node["eff_height"] = sum(
+                child["eff_height"] for child in children
+            ) + margin * (len(children) - 1)
+            mol_node["eff_width"] = (
+                max(child["eff_width"] for child in children)
+                + mol_node["width"]
+                + x_margin
+            )
+        else:
+            mol_node["eff_height"] = mol_node["height"]
+            mol_node["eff_width"] = mol_node["width"] + x_margin
+
+    def _add_pos(mol_node: dict[str, Any], pos: tuple[float, float]) -> None:
+        mol_node["left"] = pos[0]
+        mol_node["top"] = pos[1]
+        children = mol_node.get("children")
+        if not children:
+            return
+
+        mid_y = pos[1] + mol_node["height"] * 0.5
+        children_height = sum(
+            child["eff_height"] for child in children
+        ) + margin * (len(children) - 1)
+        children_leftmost = min(
+            pos[0] - x_margin - child["width"] for child in children
+        )
+        child_y = mid_y - children_height * 0.5
+        child_ys: list[float] = []
+        for child in children:
+            y_adjust = (child["eff_height"] - child["height"]) * 0.5
+            child_ys.append(child_y + y_adjust)
+            child_y += margin + child["eff_height"]
+
+        for idx, (child, child_y0) in enumerate(zip(children, child_ys)):
+            child_x = children_leftmost
+            resolved_child_y = child_y0
+            if not child.get("children") and idx == 0 and len(children) > 1:
+                resolved_child_y = child_ys[idx + 1] - margin - child["height"]
+            elif not child.get("children") and idx > 0:
+                resolved_child_y = (
+                    child_ys[idx - 1] + margin + children[idx - 1]["height"]
+                )
+            _add_pos(child, (child_x, resolved_child_y))
+
+    mol_tree = _extract_mol_tree(route_dict)
+    _add_effective_size(mol_tree)
+    pos0 = (
+        mol_tree["eff_width"] - mol_tree["width"] + margin,
+        mol_tree["eff_height"] * 0.5 - mol_tree["height"] * 0.5,
+    )
+    _add_pos(mol_tree, pos0)
+
+    placed_mols: list[dict[str, Any]] = []
+    edges: list[tuple[float, float, float, float]] = []
+    polylines: list[list[tuple[float, float]]] = []
+    circles: list[tuple[float, float, float]] = []
+    annotations: list[tuple[float, float, str, str, str]] = []
+
+    min_x = float("inf")
+    min_y = float("inf")
+    max_x = float("-inf")
+    max_y = float("-inf")
+
+    def _expand_bounds(x0: float, y0: float, x1: float, y1: float) -> None:
+        nonlocal min_x, min_y, max_x, max_y
+        min_x = min(min_x, x0)
+        min_y = min(min_y, y0)
+        max_x = max(max_x, x1)
+        max_y = max(max_y, y1)
+
+    def _collect_drawables(mol_node: dict[str, Any]) -> None:
+        left = mol_node["left"]
+        top = mol_node["top"]
+        w = mol_node["width"]
+        h = mol_node["height"]
+        placed_mols.append(mol_node)
+        _expand_bounds(left, top, left + w, top + h)
+
+        children = mol_node.get("children")
+        if not children:
+            return
+
+        children_right = max(child["left"] + child["width"] for child in children)
+        mid_x = children_right + left_gap
+        mid_y = top + h * 0.5
+        edges.append((left, mid_y, mid_x, mid_y))
+        for child in children:
+            _collect_drawables(child)
+            child_mid_y = child["top"] + child["height"] * 0.5
+            polylines.append(
+                [
+                    (mid_x, mid_y),
+                    (mid_x, child_mid_y),
+                    (child["left"] + child["width"], child_mid_y),
+                ]
+            )
+
+        r = 7.5
+        circles.append((mid_x, mid_y, r))
+        _expand_bounds(mid_x - r, mid_y - r, mid_x + r, mid_y + r)
+
+        if annotate_reactions:
+            prob_label, occ_label = _format_reaction_annotation_lines(
+                mol_node.get("reaction_metadata")
+            )
+            text_x = mid_x + circle_text_gap
+            if prob_label:
+                annotations.append((text_x, mid_y - 6.0, prob_label, "#0f172a", "alphabetic"))
+                _expand_bounds(
+                    text_x,
+                    mid_y - 24.0,
+                    text_x + _measure_label_width(prob_label),
+                    mid_y - 4.0,
+                )
+            if occ_label:
+                annotations.append((text_x, mid_y + 18.0, occ_label, "#334155", "alphabetic"))
+                _expand_bounds(
+                    text_x,
+                    mid_y + 2.0,
+                    text_x + _measure_label_width(occ_label),
+                    mid_y + 22.0,
+                )
+
+    _collect_drawables(mol_tree)
+
+    outer_pad = 24.0
+    if not math.isfinite(min_x):
+        min_x, min_y, max_x, max_y = 0.0, 0.0, 120.0, 80.0
+    dx = outer_pad - min_x
+    dy = outer_pad - min_y
+    total_w = (max_x - min_x) + 2.0 * outer_pad
+    total_h = (max_y - min_y) + 2.0 * outer_pad
+
+    svg_parts: list[str] = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        (
+            f'<svg xmlns="http://www.w3.org/2000/svg" version="1.1" '
+            f'width="{total_w:.1f}" height="{total_h:.1f}" '
+            f'viewBox="0 0 {total_w:.1f} {total_h:.1f}">'
+        ),
+        f'  <rect x="0" y="0" width="{total_w:.1f}" height="{total_h:.1f}" fill="#ffffff" />',
+        '  <g class="route-edges" stroke="#000000" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round">',
+    ]
+
+    for x0, y0, x1, y1 in edges:
+        svg_parts.append(
+            f'    <line x1="{x0 + dx:.2f}" y1="{y0 + dy:.2f}" x2="{x1 + dx:.2f}" y2="{y1 + dy:.2f}" />'
+        )
+    for pts in polylines:
+        pts_str = " ".join(f"{px + dx:.2f},{py + dy:.2f}" for px, py in pts)
+        svg_parts.append(f'    <polyline points="{pts_str}" />')
+    for cx, cy, r in circles:
+        svg_parts.append(
+            f'    <circle cx="{cx + dx:.2f}" cy="{cy + dy:.2f}" r="{r:.1f}" fill="#000000" stroke="none" />'
+        )
+    svg_parts.append("  </g>")
+
+    if annotations:
+        svg_parts.append(
+            '  <g class="route-annotations" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="16" font-weight="500">'
+        )
+        for tx, ty, label_text, fill_color, _baseline in annotations:
+            svg_parts.append(
+                f'    <text x="{tx + dx:.2f}" y="{ty + dy:.2f}" fill="{fill_color}">{html.escape(label_text)}</text>'
+            )
+        svg_parts.append("  </g>")
+
+    svg_parts.append('  <g class="route-molecules">')
+    for mnode in placed_mols:
+        spec = mnode["spec"]
+        bx = mnode["left"] + dx
+        by = mnode["top"] + dy
+        bw = mnode["width"]
+        bh = mnode["height"]
+        draw_w = spec["draw_w"]
+        draw_h = spec["draw_h"]
+        inner_x = bx + (bw - draw_w) * 0.5
+        inner_y = by + (bh - draw_h) * 0.5
+        svg_parts.append(
+            f'    <rect x="{bx:.2f}" y="{by:.2f}" width="{bw:.2f}" height="{bh:.2f}" '
+            f'rx="10" ry="10" fill="#ffffff" stroke="{spec["frame_color"]}" stroke-width="2" />'
+        )
+        svg_parts.append(
+            f'    <svg x="{inner_x:.2f}" y="{inner_y:.2f}" width="{draw_w:.2f}" height="{draw_h:.2f}" '
+            f'viewBox="{spec["raw_vb_x"]:.2f} {spec["raw_vb_y"]:.2f} {spec["raw_w"]:.2f} {spec["raw_h"]:.2f}">'
+        )
+        if spec["inner_svg"]:
+            svg_parts.append(f'      {spec["inner_svg"]}')
+        svg_parts.append("    </svg>")
+    svg_parts.append("  </g>")
+    svg_parts.append("</svg>")
+    return "\n".join(svg_parts)
 
 
 # ---------------------------------------------------------------------------

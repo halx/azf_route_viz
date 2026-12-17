@@ -14,7 +14,7 @@
           <span>AiZynthFinder Route Visualizer</span>
           <span class="version-badge" id="app-version">v{{ app_version }}</span>
         </h1>
-        <p class="subtitle">REINVENT top-molecule explorer, retrosynthesis route viewer, and batch statistics</p>
+        <p class="subtitle">AiZynthFinder retrosynthesis route viewer, batch statistics, and optional REINVENT molecule explorer</p>
       </div>
       <div class="header-right">
         {% if allowed_root %}
@@ -84,9 +84,9 @@
           <section id="input-section">
             <div class="section-header">
               <div>
-                <h2>Load REINVENT &amp; AiZynthFinder Outputs</h2>
+                <h2>Load AiZynthFinder &amp; Optional REINVENT Outputs</h2>
                 <p class="section-desc">
-                  Choose a REINVENT stage CSV and the directory containing AiZynthFinder batch JSON files.
+                  Choose the directory containing AiZynthFinder batch JSON files. Optionally include a REINVENT stage CSV to rank and filter by REINVENT scores.
                 </p>
               </div>
               {% if allowed_root %}
@@ -98,17 +98,17 @@
 
             <form id="load-form" class="dataset-form">
               <div class="field-group">
-                <label for="csv-path">REINVENT Stage CSV (<code>*.csv</code>)</label>
+                <label for="csv-path">REINVENT Stage CSV (<code>*.csv</code>) <span class="optional-tag">Optional</span></label>
                 <div class="path-input-row">
                   <input
                     id="csv-path"
                     name="csv_path"
                     type="text"
-                    placeholder="/path/to/stage1_1.csv"
+                    placeholder="Optional — leave blank to load all targets from AiZynthFinder JSON"
                     value="{{ default_csv }}"
-                    required
                   />
                   <button type="button" class="btn btn-secondary" id="browse-csv-btn">Browse…</button>
+                  <button type="button" class="btn btn-secondary" id="clear-csv-btn">Clear</button>
                 </div>
               </div>
 
@@ -139,9 +139,8 @@
                       min="1"
                       max="{{ max_top_n }}"
                       value="50"
-                      required
                     />
-                    <span class="hint-text">1–{{ max_top_n }}</span>
+                    <span class="hint-text" id="topn-hint">1–{{ max_top_n }}</span>
                   </div>
                 </div>
 
@@ -167,7 +166,7 @@
             <!-- Left Pane: Top Molecules -->
             <section class="pane-card molecules-pane" id="molecules-section">
               <div class="section-header compact-header">
-                <h2>Top Molecules</h2>
+                <h2 id="molecules-heading">Top Molecules</h2>
                 <div class="grid-controls">
                   <input
                     id="mol-search"
@@ -175,6 +174,15 @@
                     placeholder="Filter SMILES, Rank, step…"
                     aria-label="Filter molecules"
                   />
+                  <select id="mol-status-filter" aria-label="Filter by route status">
+                    <option value="">All statuses</option>
+                    <option value="solved">Solved</option>
+                    <option value="partially solved">Partial only</option>
+                    <option value="unsolved">No route</option>
+                  </select>
+                  <select id="mol-file-filter" class="hidden" aria-label="Filter by batch JSON file">
+                    <option value="">All JSON files</option>
+                  </select>
                   <select id="mol-sort" aria-label="Sort molecules">
                     <option value="">Rank (default)</option>
                     <option value="Score:desc">Score ↓</option>
@@ -244,6 +252,15 @@
                 <div id="route-actions" class="route-actions hidden">
                   <select id="route-select" aria-label="Select stored route"></select>
                   <a id="download-route-btn" class="btn btn-secondary btn-sm" href="#" download>Download PNG</a>
+                  <a id="download-route-svg-btn" class="btn btn-secondary btn-sm" href="#" download>Download SVG</a>
+                  <button
+                    type="button"
+                    class="btn btn-secondary btn-sm"
+                    id="popout-route-btn"
+                    title="Open synthesis route in a separate pop-out window"
+                  >
+                    Pop Out ↗
+                  </button>
                   <button
                     type="button"
                     class="btn btn-secondary btn-sm"

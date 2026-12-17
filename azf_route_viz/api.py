@@ -36,7 +36,7 @@ STATIC_DIR = PACKAGE_DIR / "static"
 def _static_asset_version() -> str:
     """Compute a short content hash of static assets for cache busting."""
     digest = hashlib.sha256()
-    for filename in ("styles.css", "app.js"):
+    for filename in ("styles.css", "app.js", "popout.js"):
         asset = STATIC_DIR / filename
         if asset.is_file():
             digest.update(asset.read_bytes())
@@ -44,22 +44,36 @@ def _static_asset_version() -> str:
 
 
 class SessionCreateRequest(BaseModel):
-    """Request payload to load a REINVENT CSV and AiZynthFinder JSON directory."""
+    """Request payload to load an AiZynthFinder JSON directory and optional REINVENT CSV."""
 
-    csv_path: str = Field(..., min_length=1, description="Path to REINVENT stage CSV file.")
+    csv_path: Optional[str] = Field(
+        default=None,
+        description="Optional path to REINVENT stage CSV file.",
+    )
     azf_output_dir: str = Field(
         ...,
         min_length=1,
         description="Directory containing AiZynthFinder output-*.json(.gz) files.",
     )
-    top_n: int = Field(
-        50,
+    top_n: Optional[int] = Field(
+        default=50,
         ge=1,
         le=MAX_TOP_N,
-        description=f"Number of top-scoring unique valid molecules to load (1..{MAX_TOP_N}).",
+        description=(
+            f"Number of top-scoring unique valid molecules to load from CSV (1..{MAX_TOP_N}). "
+            "Ignored when csv_path is omitted."
+        ),
     )
 
-    @field_validator("csv_path", "azf_output_dir")
+    @field_validator("csv_path")
+    @classmethod
+    def _strip_optional_path(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        stripped = value.strip()
+        return stripped if stripped else None
+
+    @field_validator("azf_output_dir")
     @classmethod
     def _strip_non_empty(cls, value: str) -> str:
         stripped = value.strip()
@@ -181,6 +195,8 @@ def create_app(
         search: Optional[str] = Query(default=None),
         sort_by: Optional[str] = Query(default=None),
         sort_dir: str = Query(default="asc"),
+        status: Optional[str] = Query(default=None),
+        source_file: Optional[str] = Query(default=None),
     ) -> dict[str, Any]:
         return store.get_molecules(
             session_id=session_id,
@@ -189,6 +205,8 @@ def create_app(
             search=search,
             sort_by=sort_by,
             sort_dir=sort_dir,
+            status=status,
+            source_file=source_file,
         )
 
     @application.get("/api/molecules/svg")
@@ -217,6 +235,30 @@ def create_app(
             route_idx=route_idx,
         )
 
+    @application.get("/sessions/{session_id}/route/popout", response_class=HTMLResponse)
+    def route_popout(
+        request: Request,
+        session_id: str,
+        row_idx: Optional[int] = Query(default=None, ge=0),
+        smiles: Optional[str] = Query(default=None),
+        route_idx: Optional[int] = Query(default=None, ge=0),
+        rank: Optional[int] = Query(default=None, ge=1),
+    ) -> HTMLResponse:
+        return templates.TemplateResponse(
+            request,
+            "route_popout.html",
+            {
+                "session_id": session_id,
+                "row_idx": "" if row_idx is None else str(row_idx),
+                "smiles": smiles or "",
+                "route_idx": "" if route_idx is None else str(route_idx),
+                "rank": "" if rank is None else str(rank),
+                "asset_version": _static_asset_version(),
+                "app_version": __version__,
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
     @application.get("/api/sessions/{session_id}/route/image")
     def get_route_image(
         session_id: str,
@@ -239,6 +281,29 @@ def create_app(
         if download:
             headers["Content-Disposition"] = f'attachment; filename="{filename}"'
         return Response(content=png_bytes, media_type="image/png", headers=headers)
+
+    @application.get("/api/sessions/{session_id}/route/svg")
+    def get_route_svg(
+        session_id: str,
+        row_idx: Optional[int] = Query(default=None, ge=0),
+        smiles: Optional[str] = Query(default=None),
+        route_idx: Optional[int] = Query(default=None, ge=0),
+        in_stock_color: str = Query(default="green"),
+        not_in_stock_color: str = Query(default="orange"),
+        download: bool = Query(default=False),
+    ) -> Response:
+        svg_text, filename = store.get_route_svg(
+            session_id=session_id,
+            row_idx=row_idx,
+            smiles=smiles,
+            route_idx=route_idx,
+            in_stock_color=in_stock_color,
+            not_in_stock_color=not_in_stock_color,
+        )
+        headers: dict[str, str] = {"Cache-Control": "no-store"}
+        if download:
+            headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+        return Response(content=svg_text, media_type="image/svg+xml", headers=headers)
 
     @application.get("/api/sessions/{session_id}/stats")
     def get_stats(session_id: str) -> dict[str, Any]:
