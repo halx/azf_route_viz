@@ -19,6 +19,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+## [0.3.0] - 2026-12-17
+
+### Added
+- Optional REINVENT Stage CSV / JSON-only mode (`load_molecules_from_json()`, optional `csv_path` in `POST /api/sessions` and the Web GUI with a **Clear** button, and optional CSV + **Clear CSV** button in `InputPathSelector` / `route_visualizer.py`), loading all unique target molecules directly from AiZynthFinder batch JSON files sorted by `top_score` descending and deduplicated by exact SMILES.
+- Route-status filtering (`All statuses`, `Solved`, `Partial only`, `No route`) in the Web GUI and `GET /api/sessions/{session_id}/molecules` for both CSV and JSON-only modes, plus per-batch JSON file filtering (`source_file`), natural filename sorting, and `source_file_hint` lookup in `AiZynthOutputIndex.find()`.
+- Vector SVG synthesis route rendering (`render_route_svg()`), notebook export (`LiveRouteExplorer.save_current_route_svg()`), FastAPI endpoint (`GET /api/sessions/{session_id}/route/svg` with `?download=true`), and a **Download SVG** button in the Web GUI.
+- Standalone **Pop Out ↗** synthesis route window (`GET /sessions/{session_id}/route/popout`, `route_popout.html`, `popout.js`) displaying the vector SVG diagram with zoom controls (`−`, `+`, `Fit`, `Ctrl`/`Cmd`+wheel), route switching, PNG/SVG downloads, and a collapsible route-details drawer.
+
+### Changed
+- Web GUI molecule cards, sort dropdown, search bar, and `select_mols2grid_columns()` adapt dynamically between REINVENT CSV mode and JSON-only mode (`State Score`, `Steps`, `Stock`, `File`), and `Top N` is automatically disabled and ignored when no CSV is provided.
+- JSON-only sessions reuse the initial `collect_global_statistics()` scan for background statistics computation, and static asset cache busting (`_static_asset_version()`) now includes `popout.js`.
+
 ## [0.2.0] - 2026-12-14
 
 ### Added
@@ -35,6 +47,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - FastAPI web service and `azf-route-viz` CLI featuring browser-style workspace and detail tabs, a clip-free server-side file/directory picker modal, split-pane `Route Explorer` with `Wide View` toggle, color-coded Top Molecules card frames (green/orange/red for solved/partial/no-route), diagram-first Synthesis Route viewer, eagerly computed statistics dashboards, static asset cache busting (`?v=<hash>` + `Cache-Control: no-store`), and version display in the GUI header and `/api/health`.
 - Unit, service, and integration test suite (`tests/test_azf_route_utils.py`, `tests/test_fastapi_service.py`), Apache-2.0 `LICENSE`, `README.md`, and workspace `release` skill.
 
-[unreleased]: https://github.com/halx/azf_route_viz/compare/v0.2.0...HEAD
+[unreleased]: https://github.com/halx/azf_route_viz/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/halx/azf_route_viz/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/halx/azf_route_viz/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/halx/azf_route_viz/releases/tag/v0.1.0
