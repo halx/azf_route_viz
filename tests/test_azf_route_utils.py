@@ -16,8 +16,11 @@ from PIL import Image, ImageChops
 from azf_route_viz.core import _format_reaction_annotation_lines
 from azf_route_utils import (
     AiZynthOutputIndex,
+    CAZP_ANNOTATION_COLUMNS,
     InputPathSelector,
     LiveRouteExplorer,
+    annotate_csv_file,
+    annotate_smiles_dataframe,
     canonicalize_smiles,
     classify_route_status,
     classify_target_status,
@@ -27,6 +30,7 @@ from azf_route_utils import (
     extract_route_scores,
     extract_route_scores_table,
     extract_route_stock_usage,
+    extract_target_annotations,
     inspect_json_schema,
     load_molecules_from_json,
     load_top_molecules,
@@ -1183,6 +1187,401 @@ def test_render_route_svg_solved_partial_unsolved_and_options() -> None:
     ET.fromstring(svg_rgb)
     assert 'stroke="rgb(0,128,0)"' in svg_rgb
     assert 'stroke="rgb(255,165,0)"' in svg_rgb
+
+
+# ---------------------------------------------------------------------------
+# CSV annotation helpers (CAZP-prefixed columns)
+# ---------------------------------------------------------------------------
+
+
+def _sample_two_step_solved_tree() -> dict:
+    return {
+        "type": "mol",
+        "hide": False,
+        "smiles": "CC(=O)Nc1ccc(O)cc1",
+        "is_chemical": True,
+        "in_stock": False,
+        "scores": {
+            "state score": 0.985,
+            "number of reactions": 2,
+            "number of pre-cursors": 3,
+            "number of pre-cursors in stock": 3,
+            "stock availability": 1.0,
+        },
+        "metadata": {"created_at_iteration": 4, "is_solved": True},
+        "children": [
+            {
+                "type": "reaction",
+                "hide": False,
+                "smiles": "CC(=O)Nc1ccc(O)cc1>>CC(=O)Cl.Nc1ccc(O)cc1",
+                "is_reaction": True,
+                "metadata": {
+                    "template": "[C:1](=[O:2])-[N:3]>>[C:1](=[O:2])-Cl.[N:3]",
+                },
+                "children": [
+                    {
+                        "type": "mol",
+                        "hide": False,
+                        "smiles": "CC(=O)Cl",
+                        "is_chemical": True,
+                        "in_stock": True,
+                    },
+                    {
+                        "type": "mol",
+                        "hide": False,
+                        "smiles": "Nc1ccc(O)cc1",
+                        "is_chemical": True,
+                        "in_stock": False,
+                        "children": [
+                            {
+                                "type": "reaction",
+                                "hide": False,
+                                "smiles": "Nc1ccc(O)cc1>>O=[N+]([O-])c1ccc(O)cc1",
+                                "is_reaction": True,
+                                "metadata": {
+                                    "template": "[N;H2:1]-[c:2]>>[O]=[N+]([O-])-[c:2]",
+                                },
+                                "children": [
+                                    {
+                                        "type": "mol",
+                                        "hide": False,
+                                        "smiles": "O=[N+]([O-])c1ccc(O)cc1",
+                                        "is_chemical": True,
+                                        "in_stock": True,
+                                    }
+                                ],
+                            }
+                        ],
+                    },
+                ],
+            }
+        ],
+    }
+
+
+def _sample_cazp_partial_tree() -> dict:
+    return {
+        "type": "mol",
+        "hide": False,
+        "smiles": "CC(=O)Nc1ccccc1",
+        "is_chemical": True,
+        "in_stock": False,
+        "scores": {
+            "state score": 0.45,
+            "number of reactions": 1,
+            "number of pre-cursors": 2,
+            "number of pre-cursors in stock": 1,
+            "stock availability": 0.5,
+        },
+        "metadata": {"created_at_iteration": 7, "is_solved": False},
+        "children": [
+            {
+                "type": "reaction",
+                "hide": False,
+                "smiles": "CC(=O)Nc1ccccc1>>CC(=O)Cl.Nc1ccccc1",
+                "is_reaction": True,
+                "metadata": {
+                    "template": "[C:1](=[O:2])-[N:3]>>[C:1](=[O:2])-Cl.[N:3]",
+                },
+                "children": [
+                    {
+                        "type": "mol",
+                        "hide": False,
+                        "smiles": "CC(=O)Cl",
+                        "is_chemical": True,
+                        "in_stock": True,
+                    },
+                    {
+                        "type": "mol",
+                        "hide": False,
+                        "smiles": "Nc1ccccc1",
+                        "is_chemical": True,
+                        "in_stock": False,
+                    },
+                ],
+            }
+        ],
+    }
+
+
+def _sample_unsolved_zero_step_tree(smiles: str = "CC(=O)Nc1ccccc1") -> dict:
+    return {
+        "type": "mol",
+        "hide": False,
+        "smiles": smiles,
+        "is_chemical": True,
+        "in_stock": False,
+        "scores": {
+            "state score": 0.0491,
+            "number of reactions": 0,
+            "number of pre-cursors": 1,
+            "number of pre-cursors in stock": 0,
+            "stock availability": 0.0,
+        },
+        "metadata": {"created_at_iteration": 1, "is_solved": False},
+        "children": [],
+    }
+
+
+def test_extract_target_annotations_solved_multistep() -> None:
+    record = {
+        "target": "CC(=O)Nc1ccc(O)cc1",
+        "is_solved": True,
+        "top_score": 0.985,
+        "number_of_steps": 2,
+        "stock_info": {
+            "CC(=O)Cl": ["zinc", "enamine"],
+            "O=[N+]([O-])c1ccc(O)cc1": ["molport", "enamine"],
+        },
+        "trees": [
+            _sample_two_step_solved_tree(),
+            _sample_cazp_partial_tree(),
+            _sample_unsolved_zero_step_tree("CC(=O)Nc1ccc(O)cc1"),
+        ],
+    }
+    ann = extract_target_annotations(record)
+    assert tuple(ann.keys()) == CAZP_ANNOTATION_COLUMNS
+    assert ann["CAZP best route steps"] == 2
+    assert ann["CAZP route resolution"] == "solved"
+    assert ann["CAZP reaction SMARTS"] == (
+        "[C:1](=[O:2])-[N:3]>>[C:1](=[O:2])-Cl.[N:3] | "
+        "[N;H2:1]-[c:2]>>[O]=[N+]([O-])-[c:2]"
+    )
+    assert ann["CAZP stocks"] == "enamine; molport; zinc"
+    assert ann["CAZP all routes steps"] == "2,1,0"
+    assert ann["CAZP routes returned"] == 3
+    assert ann["CAZP routes fully resolved"] == 1
+    assert ann["CAZP routes partially resolved"] == 1
+
+
+def test_extract_target_annotations_partial_auto_surfaced() -> None:
+    record = {
+        "target": "CC(=O)Nc1ccccc1",
+        "is_solved": False,
+        "top_score": 0.0491,
+        "number_of_steps": 0,
+        "stock_info": {"CC(=O)Cl": ["enamine"]},
+        "trees": [
+            _sample_unsolved_zero_step_tree("CC(=O)Nc1ccccc1"),
+            _sample_cazp_partial_tree(),
+        ],
+    }
+    ann = extract_target_annotations(record)
+    assert ann["CAZP best route steps"] == 1
+    assert ann["CAZP route resolution"] == "partially solved"
+    assert ann["CAZP reaction SMARTS"] == "[C:1](=[O:2])-[N:3]>>[C:1](=[O:2])-Cl.[N:3]"
+    # Stocks column is populated only for fully solved routes
+    assert ann["CAZP stocks"] == ""
+    assert ann["CAZP all routes steps"] == "0,1"
+    assert ann["CAZP routes returned"] == 2
+    assert ann["CAZP routes fully resolved"] == 0
+    assert ann["CAZP routes partially resolved"] == 1
+
+
+def test_extract_target_annotations_unsolved_and_empty_trees() -> None:
+    rec_zero = {
+        "target": "Oc1ccccc1",
+        "is_solved": False,
+        "top_score": 0.0491,
+        "number_of_steps": 0,
+        "stock_info": {},
+        "trees": [_sample_unsolved_zero_step_tree("Oc1ccccc1")],
+    }
+    ann_zero = extract_target_annotations(rec_zero)
+    assert ann_zero["CAZP best route steps"] == 0
+    assert ann_zero["CAZP route resolution"] == "unsolved"
+    assert ann_zero["CAZP reaction SMARTS"] == ""
+    assert ann_zero["CAZP stocks"] == ""
+    assert ann_zero["CAZP all routes steps"] == "0"
+    assert ann_zero["CAZP routes returned"] == 1
+    assert ann_zero["CAZP routes fully resolved"] == 0
+    assert ann_zero["CAZP routes partially resolved"] == 0
+
+    rec_empty = {
+        "target": "Oc1ccccc1",
+        "is_solved": False,
+        "top_score": 0.0,
+        "number_of_steps": 0,
+        "trees": [],
+    }
+    ann_empty = extract_target_annotations(rec_empty)
+    assert ann_empty["CAZP best route steps"] == 0
+    assert ann_empty["CAZP route resolution"] == "unsolved"
+    assert ann_empty["CAZP all routes steps"] == ""
+    assert ann_empty["CAZP routes returned"] == 0
+
+
+def test_annotate_smiles_dataframe_step_hint_best_score_canonical_and_unmatched(
+    tmp_path: Path,
+) -> None:
+    azf_dir = tmp_path / "azf_out"
+    azf_dir.mkdir()
+
+    # Batch 1: acetanilide partially solved (lower top_score)
+    batch1 = {
+        "schema": _sample_schema(),
+        "data": [
+            {
+                "index": 0,
+                "target": "CC(=O)Nc1ccccc1",
+                "is_solved": False,
+                "top_score": 0.45,
+                "number_of_steps": 0,
+                "stock_info": {"CC(=O)Cl": ["enamine"]},
+                "trees": [
+                    _sample_unsolved_zero_step_tree("CC(=O)Nc1ccccc1"),
+                    _sample_cazp_partial_tree(),
+                ],
+            }
+        ],
+    }
+    with gzip.open(azf_dir / "output-1.json.gz", "wt", encoding="utf-8") as fh:
+        json.dump(batch1, fh)
+
+    # Batch 2: acetanilide fully solved (higher top_score) + phenol (canonical form Oc1ccccc1)
+    batch2 = {
+        "schema": _sample_schema(),
+        "data": [
+            {
+                "index": 0,
+                "target": "CC(=O)Nc1ccccc1",
+                "is_solved": True,
+                "top_score": 0.994,
+                "number_of_steps": 1,
+                "stock_info": {
+                    "CC(=O)Cl": ["molport"],
+                    "Nc1ccccc1": ["enamine"],
+                },
+                "trees": [_sample_solved_tree()],
+            },
+            {
+                "index": 1,
+                "target": "Oc1ccccc1",
+                "is_solved": False,
+                "top_score": 0.05,
+                "number_of_steps": 0,
+                "stock_info": {},
+                "trees": [_sample_unsolved_zero_step_tree("Oc1ccccc1")],
+            },
+        ],
+    }
+    with gzip.open(azf_dir / "output-2.json.gz", "wt", encoding="utf-8") as fh:
+        json.dump(batch2, fh)
+
+    df = pd.DataFrame(
+        {
+            "SMILES": [
+                "CC(=O)Nc1ccccc1",  # row 0: step=1 -> matches batch 1 (partial)
+                "CC(=O)Nc1ccccc1",  # row 1: step=99 (miss) -> global best batch 2 (solved)
+                "c1ccc(O)cc1",      # row 2: non-canonical phenol -> canonical fallback
+                "CCCCCCCCCC",       # row 3: not in any JSON -> unmatched
+                "",                 # row 4: blank SMILES -> unmatched
+                "CC(=O)Nc1ccccc1",  # row 5: duplicate row, step=2 -> matches batch 2 (solved)
+            ],
+            "Score": [0.91, 0.90, 0.85, 0.82, 0.81, 0.80],
+            "step": [1, 99, None, 2, 1, 2],
+        }
+    )
+
+    out, summary = annotate_smiles_dataframe(df, azf_dir)
+    assert len(out) == len(df)
+    assert list(out["Score"]) == [0.91, 0.90, 0.85, 0.82, 0.81, 0.80]
+    for col in CAZP_ANNOTATION_COLUMNS:
+        assert col in out.columns
+
+    # Row 0: step-hint matched batch 1 (partially solved)
+    assert out.loc[0, "CAZP route resolution"] == "partially solved"
+    assert out.loc[0, "CAZP best route steps"] == 1
+    assert out.loc[0, "CAZP stocks"] == ""
+    assert out.loc[0, "CAZP all routes steps"] == "0,1"
+
+    # Row 1: global highest top_score fallback -> batch 2 (solved)
+    assert out.loc[1, "CAZP route resolution"] == "solved"
+    assert out.loc[1, "CAZP best route steps"] == 1
+    assert out.loc[1, "CAZP stocks"] == "enamine; molport"
+    assert out.loc[1, "CAZP routes fully resolved"] == 1
+
+    # Row 2: canonical fallback matched phenol in batch 2
+    assert out.loc[2, "CAZP route resolution"] == "unsolved"
+    assert out.loc[2, "CAZP best route steps"] == 0
+    assert out.loc[2, "CAZP routes returned"] == 1
+
+    # Rows 3 & 4: unmatched -> <NA>
+    for idx in (3, 4):
+        for col in CAZP_ANNOTATION_COLUMNS:
+            assert pd.isna(out.loc[idx, col])
+
+    # Row 5: duplicate row preserved & matched batch 2
+    assert out.loc[5, "CAZP route resolution"] == "solved"
+    assert out.loc[5, "CAZP stocks"] == "enamine; molport"
+
+    assert summary["total_rows"] == 6
+    assert summary["matched_rows"] == 4
+    assert summary["unmatched_rows"] == 2
+    assert summary["matched_step_hint"] == 2
+    assert summary["matched_global_exact"] == 1
+    assert summary["matched_canonical"] == 1
+    assert summary["solved"] == 2
+    assert summary["partially_solved"] == 1
+    assert summary["unsolved"] == 1
+
+    # With use_step_hint=False, Row 0 picks global highest top_score (batch 2, solved)
+    out_global, _ = annotate_smiles_dataframe(df, azf_dir, use_step_hint=False)
+    assert out_global.loc[0, "CAZP route resolution"] == "solved"
+    assert out_global.loc[0, "CAZP stocks"] == "enamine; molport"
+
+    # Idempotent overwrite when re-running on an already-annotated DataFrame
+    out_again, _ = annotate_smiles_dataframe(out, azf_dir)
+    assert list(out_again.columns) == list(out.columns)
+    assert out_again.equals(out)
+
+
+def test_annotate_csv_file_end_to_end_and_sibling_autodetect(tmp_path: Path) -> None:
+    azf_dir = tmp_path / "reinvent-aizynthfinder-outputs"
+    azf_dir.mkdir()
+    batch = {
+        "schema": _sample_schema(),
+        "data": [
+            {
+                "index": 0,
+                "target": "CC(=O)Nc1ccccc1",
+                "is_solved": True,
+                "top_score": 0.994,
+                "number_of_steps": 1,
+                "stock_info": {
+                    "CC(=O)Cl": ["enamine"],
+                    "Nc1ccccc1": ["zinc"],
+                },
+                "trees": [_sample_solved_tree()],
+            }
+        ],
+    }
+    with gzip.open(azf_dir / "output-1.json.gz", "wt", encoding="utf-8") as fh:
+        json.dump(batch, fh)
+
+    csv_path = tmp_path / "score_0.8.csv"
+    pd.DataFrame(
+        {
+            "SMILES": ["CC(=O)Nc1ccccc1", "CCCCCCCCCC"],
+            "Score": [0.95, 0.81],
+        }
+    ).to_csv(csv_path, index=False)
+
+    out_path, summary = annotate_csv_file(csv_path)
+    assert out_path == tmp_path / "score_0.8_annotated.csv"
+    assert out_path.is_file()
+    assert summary["matched_rows"] == 1
+    assert summary["unmatched_rows"] == 1
+
+    raw_lines = out_path.read_text(encoding="utf-8").splitlines()
+    assert len(raw_lines) == 3
+    # Header contains original columns + all 8 CAZP columns
+    assert raw_lines[0].endswith(",".join(CAZP_ANNOTATION_COLUMNS))
+    # Matched row serializes clean integers (not "1.0")
+    assert ",1,solved," in raw_lines[1]
+    assert ",enamine; zinc,1,1,1,0" in raw_lines[1]
+    # Unmatched row serializes clean empty cells (no "nan" or "<NA>")
+    assert raw_lines[2] == "CCCCCCCCCC,0.81,,,,,,,,"
 
 
 # ---------------------------------------------------------------------------

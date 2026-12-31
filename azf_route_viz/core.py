@@ -42,6 +42,16 @@ RESOLUTION_LABELS: dict[str, str] = {
     "partially solved": "Partial route",
     "unsolved": "No route",
 }
+CAZP_ANNOTATION_COLUMNS: tuple[str, ...] = (
+    "CAZP best route steps",
+    "CAZP route resolution",
+    "CAZP reaction SMARTS",
+    "CAZP stocks",
+    "CAZP all routes steps",
+    "CAZP routes returned",
+    "CAZP routes fully resolved",
+    "CAZP routes partially resolved",
+)
 
 
 # ---------------------------------------------------------------------------
@@ -715,6 +725,9 @@ def select_default_route_idx(trees: list[dict[str, Any]]) -> int:
         return 0
     if classify_route_status(trees[0]) != "unsolved (0 steps)":
         return 0
+    for idx, tree in enumerate(trees):
+        if classify_route_status(tree) == "solved":
+            return idx
     for idx, tree in enumerate(trees):
         if classify_route_status(tree) == "partially solved":
             return idx
@@ -2832,3 +2845,387 @@ def _build_stock_highlight_html(
         f"{float(top_row['All In-Stock BBs (Partial %)']):.1f}%)."
         "</div>"
     )
+
+
+# ---------------------------------------------------------------------------
+# CSV annotation from AiZynthFinder batch JSON outputs
+# ---------------------------------------------------------------------------
+
+
+def _parse_step_hint(value: Any) -> Optional[int]:
+    """Convert a CSV ``step`` cell into an integer step hint, or ``None``."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        if pd.isna(value):
+            return None
+    except (TypeError, ValueError):
+        pass
+    if isinstance(value, (int, np.integer)):
+        return int(value)
+    if isinstance(value, (float, np.floating)):
+        fval = float(value)
+        if math.isfinite(fval) and fval.is_integer():
+            return int(fval)
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return int(text)
+    except ValueError:
+        try:
+            fval = float(text)
+        except ValueError:
+            return None
+        if math.isfinite(fval) and fval.is_integer():
+            return int(fval)
+        return None
+
+
+def _safe_top_score(record: dict[str, Any]) -> float:
+    raw = record.get("top_score", 0.0)
+    if raw is None or isinstance(raw, bool):
+        return 0.0
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return 0.0
+    return val if math.isfinite(val) else 0.0
+
+
+def extract_target_annotations(record: dict[str, Any]) -> dict[str, Any]:
+    """Extract CAZP-prefixed CSV annotation fields from an AiZynthFinder target record.
+
+    Reuses :func:`classify_target_status`, :func:`select_default_route_idx`,
+    :func:`classify_route_status`, :func:`_count_tree_reactions`,
+    :func:`extract_reactions_table`, and :func:`extract_route_stock_usage`.
+    """
+    trees = record.get("trees") or []
+    status = classify_target_status(record)
+
+    all_steps: list[int] = []
+    n_fully_resolved = 0
+    n_partially_resolved = 0
+    for tr in trees:
+        all_steps.append(_count_tree_reactions(tr))
+        tr_status = classify_route_status(tr)
+        if tr_status == "solved":
+            n_fully_resolved += 1
+        elif tr_status == "partially solved":
+            n_partially_resolved += 1
+
+    if trees:
+        best_tree = trees[select_default_route_idx(trees)]
+        best_steps = _count_tree_reactions(best_tree)
+        rxn_df = extract_reactions_table(best_tree)
+        if not rxn_df.empty and "template" in rxn_df.columns:
+            smarts_list = [
+                str(tmpl).strip()
+                for tmpl in rxn_df["template"].tolist()
+                if tmpl is not None and not pd.isna(tmpl) and str(tmpl).strip()
+            ]
+        else:
+            smarts_list = []
+        reaction_smarts = " | ".join(smarts_list)
+
+        if classify_route_status(best_tree) == "solved":
+            stock_usage = extract_route_stock_usage(
+                best_tree, stock_info=record.get("stock_info")
+            )
+            stocks_str = "; ".join(stock_usage["contributing"])
+        else:
+            stocks_str = ""
+    else:
+        best_steps = int(record.get("number_of_steps", 0) or 0)
+        reaction_smarts = ""
+        stocks_str = ""
+
+    return {
+        "CAZP best route steps": best_steps,
+        "CAZP route resolution": status,
+        "CAZP reaction SMARTS": reaction_smarts,
+        "CAZP stocks": stocks_str,
+        "CAZP all routes steps": ",".join(str(s) for s in all_steps),
+        "CAZP routes returned": len(trees),
+        "CAZP routes fully resolved": n_fully_resolved,
+        "CAZP routes partially resolved": n_partially_resolved,
+    }
+
+
+def annotate_smiles_dataframe(
+    df: pd.DataFrame,
+    source: str | Path | AiZynthOutputIndex,
+    smiles_col: str = "SMILES",
+    step_col: str = "step",
+    use_step_hint: bool = True,
+    allow_canonical_fallback: bool = True,
+) -> tuple[pd.DataFrame, dict[str, int]]:
+    """Annotate every row of ``df`` with CAZP route columns from AiZynthFinder JSONs.
+
+    Preserves all rows, row order, and original columns 1:1. When ``step_col`` is
+    present and ``use_step_hint`` is ``True``, probes ``output-{step}.json(.gz)``
+    first; otherwise (or on miss) selects the highest-``top_score`` record across
+    all batch JSON files (tie-broken by natural filename order), with optional
+    RDKit canonical SMILES fallback. Each JSON file is opened at most once.
+
+    Returns ``(annotated_df, summary_stats)``.
+    """
+    if smiles_col not in df.columns:
+        raise KeyError(f"SMILES column {smiles_col!r} not found in DataFrame.")
+
+    index = (
+        source
+        if isinstance(source, AiZynthOutputIndex)
+        else AiZynthOutputIndex(source)
+    )
+
+    int_cols = {
+        "CAZP best route steps",
+        "CAZP routes returned",
+        "CAZP routes fully resolved",
+        "CAZP routes partially resolved",
+    }
+
+    summary: dict[str, int] = {
+        "total_rows": len(df),
+        "matched_rows": 0,
+        "unmatched_rows": 0,
+        "matched_step_hint": 0,
+        "matched_global_exact": 0,
+        "matched_canonical": 0,
+        "solved": 0,
+        "partially_solved": 0,
+        "unsolved": 0,
+    }
+
+    out = df.copy()
+    if df.empty:
+        for col in CAZP_ANNOTATION_COLUMNS:
+            if col in int_cols:
+                out[col] = pd.array([], dtype="Int64")
+            else:
+                out[col] = pd.array([], dtype="string")
+        return out, summary
+
+    files_by_name: dict[str, Path] = {p.name: p for p in index.files}
+    loaded_files: set[Path] = set()
+    by_file_exact: dict[str, dict[str, tuple[float, dict[str, Any]]]] = {}
+    by_file_canon: dict[str, dict[str, tuple[float, dict[str, Any]]]] = {}
+    best_exact: dict[str, tuple[float, dict[str, Any]]] = {}
+    best_canon: Optional[dict[str, tuple[float, dict[str, Any]]]] = None
+    query_canon_cache: dict[str, Optional[str]] = {}
+
+    def _get_query_canon(smi: str) -> Optional[str]:
+        if smi not in query_canon_cache:
+            query_canon_cache[smi] = canonicalize_smiles(smi)
+        return query_canon_cache[smi]
+
+    def _ingest_file(path: Path) -> None:
+        nonlocal best_canon
+        if path in loaded_files:
+            return
+        loaded_files.add(path)
+        payload = _open_json_file(path)
+        file_map: dict[str, tuple[float, dict[str, Any]]] = {}
+        for rec in payload.get("data", []):
+            raw_tgt = rec.get("target")
+            if not isinstance(raw_tgt, str):
+                continue
+            tgt = raw_tgt.strip()
+            if not tgt:
+                continue
+            score = _safe_top_score(rec)
+            ann = extract_target_annotations(rec)
+
+            prev_file = file_map.get(tgt)
+            if prev_file is None or score > prev_file[0]:
+                file_map[tgt] = (score, ann)
+
+            prev_best = best_exact.get(tgt)
+            if prev_best is None or score > prev_best[0]:
+                best_exact[tgt] = (score, ann)
+
+        by_file_exact[path.name] = file_map
+        best_canon = None
+
+    def _ensure_file_canon(fname: str) -> dict[str, tuple[float, dict[str, Any]]]:
+        if fname not in by_file_canon:
+            cmap: dict[str, tuple[float, dict[str, Any]]] = {}
+            for tgt, (score, ann) in by_file_exact.get(fname, {}).items():
+                cs = canonicalize_smiles(tgt)
+                if not cs:
+                    continue
+                prev = cmap.get(cs)
+                if prev is None or score > prev[0]:
+                    cmap[cs] = (score, ann)
+            by_file_canon[fname] = cmap
+        return by_file_canon[fname]
+
+    def _ensure_best_canon() -> dict[str, tuple[float, dict[str, Any]]]:
+        nonlocal best_canon
+        if best_canon is None:
+            cmap: dict[str, tuple[float, dict[str, Any]]] = {}
+            for tgt, (score, ann) in best_exact.items():
+                cs = canonicalize_smiles(tgt)
+                if not cs:
+                    continue
+                prev = cmap.get(cs)
+                if prev is None or score > prev[0]:
+                    cmap[cs] = (score, ann)
+            best_canon = cmap
+        return best_canon
+
+    # Normalize query SMILES per row
+    queries: list[str] = []
+    for raw_val in df[smiles_col].tolist():
+        if raw_val is None or (not isinstance(raw_val, str) and pd.isna(raw_val)):
+            queries.append("")
+        else:
+            queries.append(str(raw_val).strip())
+
+    row_anns: list[Optional[dict[str, Any]]] = [None] * len(queries)
+    unresolved_indices: list[int] = []
+
+    # Pass 1: Step-hint fast path (ingest only referenced output-{step}.json(.gz) files)
+    has_step_col = bool(use_step_hint and step_col in df.columns)
+    if has_step_col:
+        step_values = [_parse_step_hint(v) for v in df[step_col].tolist()]
+        step_to_filename: dict[int, str] = {}
+        for step_int in {s for s in step_values if s is not None}:
+            for cname in (f"output-{step_int}.json.gz", f"output-{step_int}.json"):
+                if cname in files_by_name:
+                    step_to_filename[step_int] = cname
+                    _ingest_file(files_by_name[cname])
+                    break
+
+        for row_i, (query, step_int) in enumerate(zip(queries, step_values)):
+            if not query:
+                continue
+            fname = step_to_filename.get(step_int) if step_int is not None else None
+            if fname is None:
+                unresolved_indices.append(row_i)
+                continue
+
+            exact_hit = by_file_exact.get(fname, {}).get(query)
+            if exact_hit is not None:
+                row_anns[row_i] = exact_hit[1]
+                summary["matched_step_hint"] += 1
+                continue
+
+            if allow_canonical_fallback:
+                cq = _get_query_canon(query)
+                if cq is not None:
+                    canon_hit = _ensure_file_canon(fname).get(cq)
+                    if canon_hit is not None:
+                        row_anns[row_i] = canon_hit[1]
+                        summary["matched_step_hint"] += 1
+                        summary["matched_canonical"] += 1
+                        continue
+
+            unresolved_indices.append(row_i)
+    else:
+        unresolved_indices = [i for i, q in enumerate(queries) if q]
+
+    # Pass 2: Global single-pass fallback (highest top_score across all batch JSONs)
+    if unresolved_indices:
+        for path in index.files:
+            _ingest_file(path)
+
+        still_unresolved: list[int] = []
+        for row_i in unresolved_indices:
+            query = queries[row_i]
+            hit = best_exact.get(query)
+            if hit is not None:
+                row_anns[row_i] = hit[1]
+                summary["matched_global_exact"] += 1
+            else:
+                still_unresolved.append(row_i)
+
+        if still_unresolved and allow_canonical_fallback:
+            global_canon = _ensure_best_canon()
+            for row_i in still_unresolved:
+                cq = _get_query_canon(queries[row_i])
+                if cq is not None:
+                    canon_hit = global_canon.get(cq)
+                    if canon_hit is not None:
+                        row_anns[row_i] = canon_hit[1]
+                        summary["matched_canonical"] += 1
+
+    # Summarize counts
+    for ann in row_anns:
+        if ann is None:
+            summary["unmatched_rows"] += 1
+        else:
+            summary["matched_rows"] += 1
+            st = ann["CAZP route resolution"]
+            if st == "solved":
+                summary["solved"] += 1
+            elif st == "partially solved":
+                summary["partially_solved"] += 1
+            else:
+                summary["unsolved"] += 1
+
+    # Attach CAZP columns (idempotent overwrite if already present)
+    for col in CAZP_ANNOTATION_COLUMNS:
+        if col in int_cols:
+            out[col] = pd.array(
+                [ann[col] if ann is not None else pd.NA for ann in row_anns],
+                dtype="Int64",
+            )
+        else:
+            out[col] = pd.array(
+                [ann[col] if ann is not None else pd.NA for ann in row_anns],
+                dtype="string",
+            )
+
+    return out, summary
+
+
+def annotate_csv_file(
+    csv_path: str | Path,
+    azf_dir: Optional[str | Path] = None,
+    output_path: Optional[str | Path] = None,
+    smiles_col: str = "SMILES",
+    step_col: str = "step",
+    use_step_hint: bool = True,
+    allow_canonical_fallback: bool = True,
+) -> tuple[Path, dict[str, int]]:
+    """Read ``csv_path``, annotate rows with AiZynthFinder route columns, and save CSV.
+
+    If ``azf_dir`` is omitted, attempts to auto-detect a sibling
+    ``reinvent-aizynthfinder-outputs`` directory via :func:`detect_sibling_azf_dir`.
+    If ``output_path`` is omitted, writes ``<stem>_annotated.csv`` next to ``csv_path``.
+    """
+    in_path = Path(csv_path).expanduser()
+    if not in_path.is_file():
+        raise FileNotFoundError(f"Input CSV file not found: {in_path}")
+
+    if azf_dir is None:
+        detected = detect_sibling_azf_dir(in_path)
+        if detected is None:
+            raise FileNotFoundError(
+                "AiZynthFinder JSON directory not provided and no sibling "
+                f"'reinvent-aizynthfinder-outputs' directory found next to {in_path}."
+            )
+        resolved_azf_dir = detected
+    else:
+        resolved_azf_dir = Path(azf_dir).expanduser()
+
+    if output_path is None:
+        resolved_out_path = in_path.with_name(f"{in_path.stem}_annotated.csv")
+    else:
+        resolved_out_path = Path(output_path).expanduser()
+
+    df = pd.read_csv(in_path)
+    annotated_df, summary = annotate_smiles_dataframe(
+        df,
+        source=resolved_azf_dir,
+        smiles_col=smiles_col,
+        step_col=step_col,
+        use_step_hint=use_step_hint,
+        allow_canonical_fallback=allow_canonical_fallback,
+    )
+    resolved_out_path.parent.mkdir(parents=True, exist_ok=True)
+    annotated_df.to_csv(resolved_out_path, index=False)
+    return resolved_out_path, summary

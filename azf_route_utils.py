@@ -7,6 +7,7 @@ and display helpers live in :mod:`azf_route_viz.notebook`.
 from __future__ import annotations
 
 from azf_route_viz.core import (
+    CAZP_ANNOTATION_COLUMNS,
     DEFAULT_IN_STOCK_COLORS,
     RESOLUTION_LABELS,
     STATUS_COLORS,
@@ -22,6 +23,8 @@ from azf_route_viz.core import (
     _natural_sort_key,
     _normalize_stock_tuple,
     _open_json_file,
+    annotate_csv_file,
+    annotate_smiles_dataframe,
     canonicalize_smiles,
     classify_route_status,
     classify_target_status,
@@ -34,6 +37,7 @@ from azf_route_viz.core import (
     extract_route_scores,
     extract_route_scores_table,
     extract_route_stock_usage,
+    extract_target_annotations,
     figure_to_png_bytes,
     inspect_json_schema,
     load_molecules_from_json,
@@ -69,6 +73,7 @@ from azf_route_viz.notebook import (
 
 __all__ = [
     "AiZynthOutputIndex",
+    "CAZP_ANNOTATION_COLUMNS",
     "DEFAULT_GRID_NAME",
     "DEFAULT_IN_STOCK_COLORS",
     "InputPathSelector",
@@ -88,6 +93,8 @@ __all__ = [
     "_open_json_file",
     "_parse_selection_payload",
     "_style_stock_usage_table",
+    "annotate_csv_file",
+    "annotate_smiles_dataframe",
     "canonicalize_smiles",
     "classify_route_status",
     "classify_target_status",
@@ -105,6 +112,7 @@ __all__ = [
     "extract_route_scores",
     "extract_route_scores_table",
     "extract_route_stock_usage",
+    "extract_target_annotations",
     "figure_to_png_bytes",
     "inspect_json_schema",
     "load_molecules_from_json",
