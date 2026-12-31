@@ -19,6 +19,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+## [0.4.0] - 2026-12-31
+
+### Added
+- Reusable CSV annotation helpers (`CAZP_ANNOTATION_COLUMNS`, `extract_target_annotations()`, `annotate_smiles_dataframe()`, and `annotate_csv_file()`) in `azf_route_viz.core` (re-exported by `azf_route_viz` and `azf_route_utils`) to annotate every row of a SMILES CSV 1:1 from AiZynthFinder batch JSON outputs with 8 `CAZP`-prefixed columns (`CAZP best route steps`, `CAZP route resolution`, `CAZP reaction SMARTS`, `CAZP stocks`, `CAZP all routes steps`, `CAZP routes returned`, `CAZP routes fully resolved`, `CAZP routes partially resolved`).
+- Single-pass cached JSON ingestion in `annotate_smiles_dataframe()` supporting `step`-hint fast-path matching (`output-{step}.json(.gz)`), global highest-`top_score` tie-breaking across multiple batch files, RDKit canonical SMILES fallback, sibling `reinvent-aizynthfinder-outputs` auto-detection, clean nullable integer (`Int64`) / empty-cell CSV serialization, and unit tests in `tests/test_azf_route_utils.py`.
+
+### Changed
+- `select_default_route_idx()` now checks for a `"solved"` tree before falling back to `"partially solved"` when `trees[0]` is a 0-step root node.
+
 ## [0.3.0] - 2026-12-17
 
 ### Added
@@ -47,7 +56,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - FastAPI web service and `azf-route-viz` CLI featuring browser-style workspace and detail tabs, a clip-free server-side file/directory picker modal, split-pane `Route Explorer` with `Wide View` toggle, color-coded Top Molecules card frames (green/orange/red for solved/partial/no-route), diagram-first Synthesis Route viewer, eagerly computed statistics dashboards, static asset cache busting (`?v=<hash>` + `Cache-Control: no-store`), and version display in the GUI header and `/api/health`.
 - Unit, service, and integration test suite (`tests/test_azf_route_utils.py`, `tests/test_fastapi_service.py`), Apache-2.0 `LICENSE`, `README.md`, and workspace `release` skill.
 
-[unreleased]: https://github.com/halx/azf_route_viz/compare/v0.3.0...HEAD
+[unreleased]: https://github.com/halx/azf_route_viz/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/halx/azf_route_viz/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/halx/azf_route_viz/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/halx/azf_route_viz/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/halx/azf_route_viz/releases/tag/v0.1.0
